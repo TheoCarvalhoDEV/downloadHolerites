@@ -1,0 +1,11 @@
+# CPFs e senhas reais de clientes (listas de login, logins_ok/falhos): NUNCA sobem
+*.txt
+
+# Outro projeto (430 MB, com binários do Poppler e Tesseract)
+Atualização Debit/
+
+__pycache__/
+*.pyc
+build/
+dist/
+*.exe

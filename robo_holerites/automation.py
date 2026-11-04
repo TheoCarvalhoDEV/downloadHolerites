@@ -1,0 +1,751 @@
+"""Automação do portal da SEPLAG MT (Selenium): login, holerites e retratos funcionais.
+
+Cada cliente roda num Chrome próprio, numa thread do ThreadPoolExecutor.
+Parada: o botão PARAR liga `shutdown_event`; `checar_parada()` levanta `Interrompido` nos pontos
+seguros e o `with Navegador(...)` fecha o Chrome no caminho de saída.
+"""
+
+import base64
+import logging
+import os
+import re
+import shutil
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from tkinter import messagebox
+from typing import Callable, Optional
+
+import psutil
+import urllib3
+from selenium import webdriver
+from selenium.common.exceptions import TimeoutException, WebDriverException
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.print_page_options import PrintOptions
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+from webdriver_manager.chrome import ChromeDriverManager
+
+from core import (PASTA_RETRATOS, carregar_checklist, enviar_para_drive, extrair_data_desc, ja_salvo,
+                  nomear_holerites, pasta_do_cliente, resumo_erro, salvar_checklist, sanitizar_nome_pasta,
+                  vinculo_completo)
+
+# ==============================================================================
+# PORTAL: URLs E SELETORES (se o site mudar de layout, é aqui que se ajusta)
+# ==============================================================================
+
+URL_PORTAL = "https://servicos.seplag.mt.gov.br/portalservidor/"
+URL_RETRATO = "https://servicos.seplag.mt.gov.br/portalservidor/retratoFuncional"
+
+XPATH_BTN_AVISO_INICIAL = "/html/body/div[1]/div[3]/div[3]/div/div[3]/button"
+XPATH_NOME_CLIENTE = "/html/body/div[1]/div[3]/div[3]/div/div/div[1]/div/div/div/div/div/div[2]/p[1]"
+XPATH_VINCULO = "//*[contains(text(), 'Vínculo')]"
+XPATH_MENU_TROCAR_VINCULO = "//html/body/div[1]/div[3]/div[2]/div[2]/ul/li[2]/button/span"
+XPATH_TABELA_VINCULOS = "//div[@role='dialog']//table/tbody"
+XPATH_BTN_CONFIRMAR_VINCULO = "/html/body/div[1]/div[3]/div[3]/div[2]/div/div[3]/button[1]/span[2]"
+XPATH_DROPDOWN = "//div[contains(@class, 'p-dropdown-trigger')]"
+XPATH_LISTA = "//ul[@role='listbox']"
+XPATH_BTN_IMPRIMIR_HOLERITE = "/html/body/div[1]/div[3]/div[3]/div/div/div[2]/div/button/span[2]"
+XPATH_RETRATO_CARREGADO = "//*[contains(text(), 'Data nomeação')]"
+
+# Do mais específico ao mais genérico: o portal já mudou esse menu algumas vezes
+LOCATORS_MENU_HOLERITE = [
+    (By.XPATH, "//a[contains(@href, '/portalservidor/holerite')]"),
+    (By.XPATH, "//a[contains(@href, 'holerite')]"),
+    (By.XPATH, "//p[contains(@class, 'summary-box-title') and contains(text(), 'Holerite')]/ancestor::a"),
+    (By.XPATH, "//*[contains(@class, 'summary-box') and .//*[contains(text(), 'Holerite')]]"),
+    (By.PARTIAL_LINK_TEXT, "Holerite"),
+    (By.XPATH, "//a[contains(., 'Holerite')]"),
+]
+
+JS_ROLAR_ATE = "arguments[0].scrollIntoView({behavior: 'auto', block: 'center'});"
+JS_CLICAR = "arguments[0].click();"
+JS_CLICAR_LINK_HOLERITE = """
+    var link = document.querySelector('a[href*="holerite"]');
+    if (link) { link.click(); return true; }
+    return false;
+"""
+# Anula window.print() para o modal cinza de impressão nunca abrir
+JS_ANULA_PRINT = "window.print = function() {};"
+
+# Erros em que vale abrir um navegador novo e tentar de novo: rede instável, portal lento, Chrome travou/fechou
+ERROS_TRANSITORIOS = (WebDriverException, ConnectionError, TimeoutError, urllib3.exceptions.HTTPError)
+
+# Freio contra bloqueio do IP: o portal derruba as conexões quando recebe acessos demais.
+# Valores somam TODOS os navegadores. Se o portal voltar a bloquear, aumente; se ficar lento demais, diminua.
+INTERVALO_LOGIN_S = 10                    # entre um login e o próximo
+INTERVALO_PORTAL_S = 2                    # entre páginas/holerites pedidos ao portal
+PAUSAS_BLOQUEIO_S = (60, 180, 600, 1800)  # pausas seguidas ao detectar bloqueio; esgotou -> para a execução
+
+# ==============================================================================
+# ESTADO DA EXECUÇÃO (lido pela interface)
+# ==============================================================================
+
+shutdown_event = threading.Event()
+logins_falhos: list[dict] = []
+clientes_com_erro: list[str] = []  # pastas que ficaram no computador por erro (não foram ao Drive)
+_falhas_lock = threading.Lock()
+motivo_parada = ""  # preenchido quando o próprio robô para a execução (portal bloqueando)
+
+
+class Interrompido(BaseException):
+    """Parada pedida pelo usuário. É BaseException para atravessar os `except Exception` de recuperação
+    (que só devem tratar erros do portal) e chegar direto em processar_cliente."""
+
+
+def checar_parada() -> None:
+    if shutdown_event.is_set():
+        raise Interrompido
+
+
+def preparar_execucao() -> None:
+    """Zera o estado antes de um novo lote."""
+    global motivo_parada, _pausa_ate, _nivel_pausa
+    shutdown_event.clear()
+    logins_falhos.clear()
+    clientes_com_erro.clear()
+    motivo_parada, _pausa_ate, _nivel_pausa = "", 0.0, 0
+
+
+def registrar_falha(cred: dict) -> None:
+    with _falhas_lock:
+        if cred not in logins_falhos:
+            logins_falhos.append(cred)
+
+
+# ==============================================================================
+# FREIO DO PORTAL (evita bloqueio do IP por excesso de acessos)
+# ==============================================================================
+
+_portal_lock = threading.Lock()
+_pausa_ate = 0.0  # time.monotonic() até quando TODOS os navegadores ficam parados
+_nivel_pausa = 0  # próximo degrau de PAUSAS_BLOQUEIO_S
+
+
+class Ritmo:
+    """Fila única para o portal, somando todos os navegadores: no máximo 1 passagem a cada `intervalo` s,
+    e ninguém passa enquanto houver pausa por bloqueio."""
+
+    def __init__(self, intervalo: float):
+        self.intervalo = intervalo
+        self._proxima = 0.0
+
+    def aguardar(self) -> None:
+        while True:
+            checar_parada()
+            with _portal_lock:
+                agora = time.monotonic()
+                vez = max(self._proxima, _pausa_ate)
+                if vez <= agora:
+                    self._proxima = agora + self.intervalo
+                    return
+            shutdown_event.wait(vez - agora)  # como sleep, mas acorda na hora se o usuário parar
+
+
+RITMO_LOGIN = Ritmo(INTERVALO_LOGIN_S)
+RITMO_PORTAL = Ritmo(INTERVALO_PORTAL_S)
+
+
+def pausar_portal(motivo: str) -> None:
+    """Conexão recusada/derrubada = provável bloqueio do IP. Segura TODOS os navegadores pelo próximo degrau
+    de PAUSAS_BLOQUEIO_S. Esgotada a escada, para a execução: o que faltou fica para a próxima (retomada)."""
+    global motivo_parada, _pausa_ate, _nivel_pausa
+    with _portal_lock:
+        agora = time.monotonic()
+        if agora < _pausa_ate or shutdown_event.is_set():
+            return  # outro navegador já pausou por este mesmo bloqueio
+        desistir = _nivel_pausa == len(PAUSAS_BLOQUEIO_S)
+        if desistir:
+            motivo_parada = "Portal bloqueou o acesso. Rode de novo mais tarde: o robô continua de onde parou."
+            shutdown_event.set()
+        else:
+            segundos = PAUSAS_BLOQUEIO_S[_nivel_pausa]
+            _nivel_pausa += 1
+            _pausa_ate = agora + segundos
+    if desistir:
+        logging.error(f"Portal continua bloqueando após {sum(PAUSAS_BLOQUEIO_S) // 60} min de pausas. "
+                      "Execução parada; rode de novo mais tarde (ou em outra rede): o robô continua de onde parou.")
+    else:
+        logging.warning(f"Portal recusou a conexão ({motivo}): provável bloqueio por excesso de acessos. "
+                        f"Pausando todos os navegadores por {segundos / 60:g} min...")
+
+
+def portal_respondeu() -> None:
+    """O portal voltou a atender: a próxima pausa recomeça do 1º degrau."""
+    global _nivel_pausa
+    with _portal_lock:
+        _nivel_pausa = 0
+
+
+# ==============================================================================
+# NAVEGADOR
+# ==============================================================================
+
+# ponytail: o webdriver_manager grava um cache em disco; serializar evita workers escrevendo ao mesmo tempo
+_chromedriver_lock = threading.Lock()
+
+
+class Navegador:
+    """`with Navegador(pasta) as driver:` abre um Chrome que baixa PDFs direto em `pasta` e,
+    na saída (normal, erro ou parada), garante que nenhum chrome.exe/chromedriver.exe fica na RAM."""
+
+    def __init__(self, pasta_download: str):
+        self.pasta_download = pasta_download
+        self.driver: Optional[webdriver.Chrome] = None
+
+    def __enter__(self) -> webdriver.Chrome:
+        opcoes = webdriver.ChromeOptions()
+        opcoes.add_experimental_option("prefs", {
+            "download.default_directory": self.pasta_download,
+            "download.prompt_for_download": False,
+            "download.directory_upgrade": True,
+            "plugins.always_open_pdf_externally": True,
+            "profile.default_content_settings.popups": 0,
+        })
+        for arg in ("--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage", "--ignore-certificate-errors",
+                    "--allow-running-insecure-content", "--disable-blink-features=AutomationControlled",
+                    "--remote-allow-origins=*"):
+            opcoes.add_argument(arg)
+        with _chromedriver_lock:
+            caminho = ChromeDriverManager().install()
+        # Se o Chrome não abrir, o próprio Selenium encerra o chromedriver antes de levantar o erro
+        self.driver = webdriver.Chrome(service=Service(caminho), options=opcoes)
+        return self.driver
+
+    def __exit__(self, *exc) -> bool:
+        if self.driver is None:
+            return False
+        # Anota a árvore de processos ANTES do quit(). Se o Chrome travou, o quit() engole o erro e só
+        # mata o chromedriver: os chrome.exe filhos ficariam órfãos (fantasmas) sem como achá-los depois.
+        try:
+            raiz = psutil.Process(self.driver.service.process.pid)
+            processos = [raiz] + raiz.children(recursive=True)
+        except (psutil.Error, AttributeError):
+            processos = []
+        try:
+            self.driver.quit()
+        except Exception as e:
+            logging.warning(f"Falha ao fechar o navegador ({resumo_erro(e)}); encerrando os processos à força.")
+        for p in processos:
+            try:
+                p.kill()  # psutil confere se o PID ainda é o mesmo processo antes de matar
+            except psutil.Error:
+                pass  # já fechou normalmente
+        self.driver = None
+        return False
+
+
+# ==============================================================================
+# AÇÕES BÁSICAS NO PORTAL
+# ==============================================================================
+
+def carregar_pagina(driver, url: str, max_tentativas: int = 4) -> None:
+    """driver.get no ritmo do freio, com novas tentativas: o portal derruba conexões (ERR_CONNECTION_RESET)
+    quando recebe acessos demais, e cada falha pausa todos os navegadores."""
+    for tentativa in range(1, max_tentativas + 1):
+        RITMO_PORTAL.aguardar()
+        try:
+            driver.get(url)
+            return
+        except ERROS_TRANSITORIOS as e:
+            logging.warning(f"Tentativa {tentativa}/{max_tentativas} de carregar portal falhou: {resumo_erro(e)}")
+            pausar_portal(resumo_erro(e))
+            if tentativa == max_tentativas:
+                raise
+
+
+def clicar_elemento(driver, locator, wait):
+    """Clique normal; se algo cobrir o elemento, clica via JavaScript. Devolve o elemento ou None."""
+    try:
+        el = wait.until(EC.element_to_be_clickable(locator))
+        driver.execute_script(JS_ROLAR_ATE, el)
+        time.sleep(0.5)
+        el.click()
+        return el
+    except WebDriverException:
+        try:
+            el = wait.until(EC.presence_of_element_located(locator))
+            driver.execute_script(JS_CLICAR, el)
+            return el
+        except WebDriverException as e:
+            logging.error(f"Falha clique {locator}: {resumo_erro(e)}")
+            return None
+
+
+def obter_nome_cliente(wait, login: str) -> str:
+    """Nome do servidor no topo da tela (parte antes do ' - '), pronto para virar nome de pasta."""
+    try:
+        texto = wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_NOME_CLIENTE))).text
+    except WebDriverException:
+        return f"Cliente_{login}"
+    return sanitizar_nome_pasta(texto.split(" - ")[0]) or f"Cliente_{login}"
+
+
+def obter_vinculo(wait) -> str:
+    """Número do vínculo mostrado na tela com 2 dígitos ('Vínculo: 2' -> '02'); '01' se não achar."""
+    try:
+        texto = wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_VINCULO))).text
+    except WebDriverException:
+        return "01"
+    m = re.search(r"\d+", texto)
+    return m.group(0).zfill(2) if m else "01"
+
+
+def trocar_vinculo(driver, wait, escolher: Callable[[str], bool]) -> Optional[str]:
+    """Abre o diálogo de vínculos e seleciona o 1º cujo número atende escolher(numero).
+    Retorna o número escolhido, ou None se nenhum serviu ou o diálogo falhou."""
+    try:
+        driver.set_window_size(1100, 800)
+        clicar_elemento(driver, (By.XPATH, XPATH_VINCULO), wait)
+        clicar_elemento(driver, (By.XPATH, XPATH_MENU_TROCAR_VINCULO), wait)
+        wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_TABELA_VINCULOS)))
+
+        for linha in driver.find_elements(By.XPATH, XPATH_TABELA_VINCULOS + "/tr"):
+            numero = linha.find_element(By.XPATH, ".//td[3]").text.strip().zfill(2)
+            if escolher(numero):
+                radio = linha.find_element(By.XPATH, ".//td[1]//div[contains(@class, 'p-radiobutton-box')]")
+                driver.execute_script(JS_CLICAR, radio)
+                clicar_elemento(driver, (By.XPATH, XPATH_BTN_CONFIRMAR_VINCULO), wait)
+                time.sleep(3)  # o portal recarrega os dados do vínculo escolhido
+                return numero
+        return None
+    except WebDriverException:
+        return None
+
+
+# ==============================================================================
+# DOWNLOADS
+# ==============================================================================
+
+def arquivo_estavel(caminho: str, timeout: float = 30) -> bool:
+    """True quando o arquivo existe e o tamanho parou de mudar (download terminou de gravar)."""
+    inicio = time.time()
+    while time.time() - inicio < timeout:
+        checar_parada()
+        try:
+            t1 = os.path.getsize(caminho)
+            time.sleep(1)
+            if t1 == os.path.getsize(caminho) and t1 > 0:
+                return True
+        except OSError:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def salvar_download(temp_dir: str, dest_dir: str, nome_final: str) -> bool:
+    """Espera o PDF baixado aparecer em temp_dir (até 60s) e move para dest_dir/nome_final."""
+    os.makedirs(dest_dir, exist_ok=True)
+    caminho_dest = os.path.join(dest_dir, nome_final)
+
+    baixado = None
+    inicio = time.time()
+    while time.time() - inicio < 60:
+        checar_parada()
+        try:
+            pdfs = [os.path.join(temp_dir, f) for f in os.listdir(temp_dir) if f.lower().endswith(".pdf")]
+            if pdfs:
+                recente = max(pdfs, key=os.path.getctime)
+                if arquivo_estavel(recente, 5):
+                    baixado = recente
+                    break
+        except OSError:
+            pass  # arquivo renomeado/removido durante a leitura: tenta de novo
+        time.sleep(1)
+
+    if not baixado:
+        logging.error(f"Timeout download: {nome_final}")
+        return False
+
+    if os.path.exists(caminho_dest):  # já existia: descarta o duplicado
+        try:
+            os.remove(baixado)
+        except OSError:
+            pass
+        return True
+
+    try:
+        shutil.move(baixado, caminho_dest)
+    except OSError as e:
+        logging.error(f"Erro ao mover {os.path.basename(baixado)}: {e}")
+        return False
+    logging.info(f"Salvo com sucesso: {nome_final}")
+    return True
+
+
+def imprimir_pdf(driver, caminho_pdf: str) -> None:
+    """Ctrl+P silencioso: salva a página atual em PDF A4, sem abrir a janela de impressão."""
+    opcoes = PrintOptions()
+    opcoes.background = True
+    opcoes.page_width, opcoes.page_height = 21.0, 29.7  # A4 (cm), igual ao Ctrl+P
+    os.makedirs(os.path.dirname(caminho_pdf), exist_ok=True)
+    # Grava em .tmp e renomeia: se o PC desligar no meio, não fica PDF pela metade contando como "já salvo"
+    with open(caminho_pdf + ".tmp", "wb") as f:
+        f.write(base64.b64decode(driver.print_page(opcoes)))
+    os.replace(caminho_pdf + ".tmp", caminho_pdf)
+    logging.info(f"Salvo com sucesso: {os.path.basename(caminho_pdf)}")
+
+
+# ==============================================================================
+# ETAPAS DO CLIENTE: LOGIN -> HOLERITES -> RETRATOS
+# ==============================================================================
+
+def fazer_login(driver, wait, login: str, senha: str) -> bool:
+    """Preenche CPF/senha e entra. False = o portal recusou as credenciais."""
+    # Aviso que o portal às vezes mostra ao abrir
+    try:
+        aviso = WebDriverWait(driver, 2.5).until(EC.element_to_be_clickable((By.XPATH, XPATH_BTN_AVISO_INICIAL)))
+        driver.execute_script(JS_CLICAR, aviso)
+        time.sleep(0.3)
+    except WebDriverException:
+        pass
+
+    wait.until(EC.element_to_be_clickable((By.ID, "login"))).send_keys(login)
+    wait.until(EC.element_to_be_clickable((By.ID, "senha"))).send_keys(senha)
+    clicar_elemento(driver, (By.CSS_SELECTOR, ".bg1"), wait)
+
+    # Em vez de um sleep fixo: espera aparecer a mensagem de erro OU o formulário sumir (login aceito)
+    try:
+        WebDriverWait(driver, 10).until(EC.any_of(
+            EC.visibility_of_element_located((By.CLASS_NAME, "ui-messages-error")),
+            EC.invisibility_of_element_located((By.ID, "senha")),
+        ))
+    except TimeoutException:
+        pass  # nenhum dos dois: segue, e a etapa seguinte decide
+    try:
+        return not driver.find_element(By.CLASS_NAME, "ui-messages-error").is_displayed()
+    except WebDriverException:
+        return True
+
+
+def abrir_tela_holerites(driver, wait, login: str) -> None:
+    """Entra no menu Holerite. Se nenhum seletor achar o link, pede para o usuário clicar manualmente."""
+    logging.info(f"Acessando menu Holerite automaticamente para {login}...")
+    try:
+        # any_of devolve o 1º locator da lista que estiver clicável (uma espera só, em vez de 8s por locator)
+        el = wait.until(EC.any_of(*(EC.element_to_be_clickable(loc) for loc in LOCATORS_MENU_HOLERITE)))
+        driver.execute_script(JS_ROLAR_ATE, el)
+        time.sleep(0.4)
+        driver.execute_script(JS_CLICAR, el)
+        clicou = True
+    except WebDriverException:
+        try:
+            clicou = bool(driver.execute_script(JS_CLICAR_LINK_HOLERITE))
+        except WebDriverException:
+            clicou = False
+
+    if clicou:
+        logging.info(f"Tela de Holerite acessada com sucesso para {login}.")
+        time.sleep(2)
+    else:
+        logging.warning(f"Não foi possível clicar automaticamente em [Holerite] para {login}. Aguardando ação manual...")
+        pedir_clique_manual(login)
+
+
+def _clique_manual_tk(login: str) -> None:
+    messagebox.showinfo(
+        "Ação Necessária",
+        f"Navegador do Login: {login}\n\n1. No navegador, clique em [Holerite].\n2. Quando a tela carregar, clique OK aqui."
+    )
+
+
+# Como avisar o usuário e esperar o clique manual em [Holerite]: a interface web troca por um botão na página
+pedir_clique_manual: Callable[[str], None] = _clique_manual_tk
+
+
+def ler_lista_holerites(driver, wait) -> tuple[list[dict], bool]:
+    """Abre o dropdown de competências e lê os itens (2 tentativas).
+    Retorna (holerites, leu_ok). Com itens, a lista fica ABERTA para o 1º clique."""
+    for _ in range(2):
+        checar_parada()
+        clicar_elemento(driver, (By.XPATH, XPATH_DROPDOWN), wait)
+        time.sleep(1)
+        try:
+            opcoes = wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_LISTA))).find_elements(By.TAG_NAME, "li")
+            if not opcoes:
+                return [], True  # vínculo sem holerites
+            holerites = []
+            for op in opcoes:
+                texto = op.text
+                data, desc = extrair_data_desc(texto)
+                if data:
+                    holerites.append({"data": data, "descricao": desc, "texto_original": texto})
+            if holerites:
+                return holerites, True
+        except WebDriverException:
+            pass
+        ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+        time.sleep(1)
+    return [], False
+
+
+def selecionar_holerite(driver, wait, texto: str) -> bool:
+    """Escolhe o item no dropdown (reabrindo a lista se ela fechou por um erro anterior).
+    False = não conseguiu. Nesse caso NÃO se pode imprimir: sairia o holerite anterior com o nome deste."""
+    try:
+        WebDriverWait(driver, 2).until(EC.visibility_of_element_located((By.XPATH, XPATH_LISTA)))
+    except TimeoutException:
+        clicar_elemento(driver, (By.XPATH, XPATH_DROPDOWN), wait)
+    item = (By.XPATH, f"{XPATH_LISTA}/li[normalize-space()='{texto}']")
+    return clicar_elemento(driver, item, wait) is not None
+
+
+def baixar_vinculo(driver, wait, temp_dir: str, base_cli: str, nome: str, vinculo: str, estado: dict) -> int:
+    """Baixa os holerites que faltam do vínculo aberto na tela, anotando cada um no checklist. Retorna nº de erros."""
+    path_cli = os.path.join(base_cli, nome)
+    logging.info(f"[holerite] Processando Vínculo {vinculo} ({nome})")
+    erros = 0
+
+    holerites, leu = ler_lista_holerites(driver, wait)
+    if not leu:
+        # Lista não abriu: conta como erro para a pasta não ir ao Drive como se estivesse completa
+        logging.error(f"Não foi possível ler a lista de holerites do Vínculo {vinculo} ({nome}).")
+        erros += 1
+    if not holerites:
+        ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+
+    # Checklist: capta TODOS os nomes do vínculo e marca o que já está salvo (computador ou Drive)
+    nomear_holerites(vinculo, holerites)
+    for h in holerites:
+        h["ok"] = ja_salvo(base_cli, nome, f"Vínculo {vinculo}", h["nome_final"])
+    # lido_em só quando a lista abriu: sem ele o vínculo nunca é pulado na retomada
+    estado["holerites"][vinculo] = {"lido_em": datetime.now().isoformat(timespec="seconds") if leu else None,
+                                    "itens": holerites}
+    salvar_checklist(path_cli, estado)
+    pendentes = [h for h in holerites if not h["ok"]]
+    logging.info(f"Vínculo {vinculo}: {len(holerites) - len(pendentes)}/{len(holerites)} já salvos, faltam {len(pendentes)}.")
+
+    dest_dir = os.path.join(path_cli, f"Vínculo {vinculo}")
+    for h in pendentes:
+        RITMO_PORTAL.aguardar()  # cada holerite = consulta + PDF gerado no portal
+        try:
+            if not selecionar_holerite(driver, wait, h["texto_original"]):
+                logging.error(f"'{h['texto_original']}' não encontrado na lista ({nome}).")
+                erros += 1
+                continue
+            time.sleep(1)
+            driver.set_window_size(600, 800)
+            clicar_elemento(driver, (By.XPATH, XPATH_BTN_IMPRIMIR_HOLERITE), wait)
+
+            if salvar_download(temp_dir, dest_dir, h["nome_final"]):
+                h["ok"] = True
+                salvar_checklist(path_cli, estado)
+            else:
+                erros += 1
+
+            driver.execute_script("window.scrollTo(0, 0)")
+            clicar_elemento(driver, (By.XPATH, XPATH_DROPDOWN), wait)  # reabre a lista para o próximo
+        except Exception as e:
+            logging.error(f"Erro no holerite {h['nome_final']} ({nome}): {resumo_erro(e)}")
+            erros += 1
+            ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+    return erros
+
+
+def baixar_holerites(driver, wait, temp_dir: str, base_cli: str, nome: str, estado: dict) -> tuple[set, int]:
+    """1ª etapa: percorre os vínculos baixando os holerites que faltam.
+    Retomada: vínculo que o checklist dá como completo (vinculo_completo) é pulado sem abrir no portal;
+    o robô vai direto aos que faltam. Retorna (todos os vínculos do cliente, nº de erros)."""
+    completos = {v for v, info in estado["holerites"].items() if vinculo_completo(base_cli, nome, v, info)}
+    if completos:
+        logging.info(f"{nome}: vínculo(s) {', '.join(sorted(completos))} completo(s) no checklist; "
+                     "indo direto ao que falta.")
+    vinculos, erros = set(), 0
+
+    while True:
+        checar_parada()
+        vinculo = obter_vinculo(wait)
+        if vinculo in vinculos:
+            break
+        vinculos.add(vinculo)
+        if vinculo not in completos:
+            erros += baixar_vinculo(driver, wait, temp_dir, base_cli, nome, vinculo, estado)
+
+        if not trocar_vinculo(driver, wait, lambda v: v not in vinculos and v not in completos):
+            break
+        clicar_elemento(driver, (By.PARTIAL_LINK_TEXT, "Holerite"), wait)
+        time.sleep(2)
+
+    return vinculos | completos, erros
+
+
+def abrir_retrato(driver, wait) -> Optional[str]:
+    """Carrega a tela do Retrato Funcional do zero (dados atualizados) e devolve o vínculo mostrado nela."""
+    carregar_pagina(driver, URL_RETRATO)
+    wait.until(EC.presence_of_element_located((By.XPATH, XPATH_RETRATO_CARREGADO)))
+    time.sleep(2)  # ponytail: margem fixa p/ os campos terminarem de preencher
+    m = re.search(r"Vínculo:\s*(\d+)", driver.find_element(By.TAG_NAME, "body").text)
+    return m.group(1).zfill(2) if m else None
+
+
+def baixar_retratos(driver, wait, base_dir: str, nome: str, vinculos: set, estado: dict) -> int:
+    """2ª etapa, depois dos holerites: salva o Retrato Funcional dos vínculos que ainda não têm. Retorna nº de erros.
+    Vínculo com problema é tentado 2 vezes e depois pulado, sem impedir os demais."""
+    path_cli = os.path.join(base_dir, nome)
+    faltando = {v for v in vinculos if not ja_salvo(base_dir, nome, PASTA_RETRATOS, f"{v}.pdf")}
+    estado["retratos"] = {v: v not in faltando for v in vinculos}
+    salvar_checklist(path_cli, estado)
+    logging.info(f"Retratos de {nome}: {len(vinculos) - len(faltando)}/{len(vinculos)} já salvos, faltam {len(faltando)}.")
+    falhas = Counter()  # vínculo -> tentativas que deram erro
+    alvo = None  # vínculo para o qual acabou de trocar (no começo: onde os holerites terminaram)
+    for _ in range(2 * len(faltando) + 1):  # limite de voltas: nunca fica em loop
+        checar_parada()
+        if not faltando:
+            break
+        try:
+            vinculo = abrir_retrato(driver, wait)
+            if vinculo in faltando:
+                imprimir_pdf(driver, os.path.join(path_cli, PASTA_RETRATOS, f"{vinculo}.pdf"))
+                faltando.discard(vinculo)
+                estado["retratos"][vinculo] = True
+                salvar_checklist(path_cli, estado)
+            elif alvo:
+                logging.warning(f"Retrato ({nome}): pedi o vínculo {alvo}, a tela mostrou {vinculo}.")
+                falhas[alvo] += 1
+        except Exception as e:
+            motivo = "a tela do Retrato não carregou em 30s" if isinstance(e, TimeoutException) else resumo_erro(e)
+            logging.error(f"Erro no Retrato do vínculo {alvo or 'atual'} ({nome}): {motivo}")
+            if alvo:
+                falhas[alvo] += 1
+
+        pendentes = {v for v in faltando if falhas[v] < 2}
+        if not pendentes:
+            break
+        alvo = trocar_vinculo(driver, wait, lambda v: v in pendentes)
+        if not alvo:
+            logging.error(f"Não foi possível trocar de vínculo nos retratos de {nome}.")
+            break
+    if faltando and not shutdown_event.is_set():
+        logging.error(f"Retratos não salvos de {nome}: vínculo(s) {', '.join(sorted(faltando))}.")
+    return len(faltando)
+
+
+def processar_login_worker(cred: dict, pasta_dia: str, max_tentativas_login: int = 3) -> Optional[tuple[str, int]]:
+    """Um navegador por cliente: 1º baixa os holerites de todos os vínculos, depois os retratos funcionais.
+    Salva em pasta_dia/<CLIENTE> (ou onde o cliente ficou incompleto).
+    Retorna (pasta do cliente, erros) se terminou; None se login inválido ou erro crítico."""
+    login, senha = cred["login"], cred["password"]
+
+    for tentativa in range(1, max_tentativas_login + 1):
+        RITMO_LOGIN.aguardar()  # logins espaçados: muitos seguidos (ainda mais com senha errada) bloqueiam o IP
+        os.makedirs(pasta_dia, exist_ok=True)
+        temp_dir = os.path.join(pasta_dia, f"TEMP_{login}_{threading.current_thread().name}_{tentativa}")
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        os.makedirs(temp_dir, exist_ok=True)
+
+        try:
+            with Navegador(temp_dir) as driver:
+                driver.set_page_load_timeout(45)
+                wait = WebDriverWait(driver, 30)
+                driver.set_window_size(1100, 900)
+                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": JS_ANULA_PRINT})
+                carregar_pagina(driver, URL_PORTAL, max_tentativas=3)
+
+                logging.info(f"Tentando login para CPF: {login} (Tentativa {tentativa}/{max_tentativas_login})...")
+                ok = fazer_login(driver, wait, login, senha)
+                portal_respondeu()  # aceitou ou recusou a senha: em todo caso, não está bloqueando
+                if not ok:
+                    logging.error(f"Credenciais inválidas para CPF: {login}")
+                    registrar_falha(cred)
+                    return None
+
+                abrir_tela_holerites(driver, wait, login)
+                checar_parada()
+
+                nome = obter_nome_cliente(wait, login)
+                base_cli = pasta_do_cliente(pasta_dia, nome)
+                path_cli = os.path.join(base_cli, nome)
+                if base_cli != pasta_dia:
+                    logging.info(f"{nome}: continuando na pasta onde ficou incompleto: {path_cli}")
+                try:
+                    os.makedirs(path_cli, exist_ok=True)
+                    with open(os.path.join(path_cli, f"{nome}.txt"), "w") as f:
+                        f.write(f"Login: {login}\nSenha: {senha}\n")
+                except OSError:
+                    pass
+
+                estado = carregar_checklist(path_cli)  # progresso de uma execução anterior que parou no meio
+                logging.info(f"Iniciando varredura de holerites: {nome}")
+                vinculos, erros = baixar_holerites(driver, wait, temp_dir, base_cli, nome, estado)
+                checar_parada()
+                logging.info(f"Finalizado holerites de: {nome}. Iniciando retratos funcionais...")
+                erros += baixar_retratos(driver, wait, base_cli, nome, vinculos, estado)
+                logging.info(f"Finalizado processamento de: {nome}")
+                return path_cli, erros
+
+        except Exception as e:
+            if shutdown_event.is_set():
+                return None  # erro provocado pela própria parada: não conta como falha do cliente
+            if isinstance(e, ERROS_TRANSITORIOS) and tentativa < max_tentativas_login:
+                logging.warning(f"Instabilidade de conexão/rede no processamento de {login} "
+                                f"(Tentativa {tentativa}/{max_tentativas_login}): {resumo_erro(e)[:120]}. "
+                                "Reiniciando navegador...")
+                pausar_portal(resumo_erro(e)[:120])
+                continue
+            logging.error(f"Erro crítico no processamento de {login}: {resumo_erro(e)}")
+            registrar_falha(cred)
+            return None
+        finally:
+            # Roda depois do `with`: o Chrome já fechou e soltou os arquivos da pasta temporária
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def processar_cliente(cred: dict, pasta_dia: str, enviar_drive: bool = True) -> bool:
+    """Processa o cliente e, se holerites e retratos saíram sem erro, envia a pasta ao Drive (quando ativado).
+    Devolve False se a parada o interrompeu no meio: esse cliente não conta como finalizado no progresso."""
+    try:
+        res = processar_login_worker(cred, pasta_dia)
+    except Interrompido:
+        return False
+    if shutdown_event.is_set():
+        return cred in logins_falhos  # senha errada antes da parada terminou; o resto ficou pela metade
+    if not res:
+        return True  # login inválido ou erro crítico: terminou (como falha)
+    path_cli, erros = res
+    nome = os.path.basename(path_cli)
+    if erros:
+        logging.warning(f"{nome}: {erros} erro(s) — pasta mantida no computador, não enviada ao Drive.")
+        clientes_com_erro.append(nome)
+    elif enviar_drive:
+        enviar_para_drive(path_cli)
+    else:
+        logging.info(f"{nome}: concluído. Envio ao Drive desativado — pasta mantida em {path_cli}.")
+    return True
+
+
+def executar_lote(creds: list[dict], base_dir: str, max_workers: int, enviar_drive: bool,
+                  ao_progredir: Callable[[int, int], None]) -> None:
+    """Roda todos os clientes em paralelo (um Chrome por thread).
+    ao_progredir(finalizados, total) a cada cliente que terminou; os interrompidos pela parada não contam."""
+    logging.info(f"Disparando automação com {max_workers} navegadores simultâneos...")
+    pasta_dia = os.path.join(base_dir, datetime.now().strftime("%d-%m-%Y"))  # pasta do dia em que a execução começou
+    logging.info(f"Diretório de salvamento: {pasta_dia}")
+    logging.info("Envio ao Drive: ATIVADO" if enviar_drive else "Envio ao Drive: DESATIVADO (pastas ficam na pasta de destino)")
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(processar_cliente, c, pasta_dia, enviar_drive): c for c in creds}
+        finalizados = 0
+        for future in as_completed(futures):
+            erro = future.exception()
+            if erro is not None:  # erro fora dos tratamentos do worker (ex.: sem permissão na pasta)
+                logging.error(f"Erro inesperado no processamento de {futures[future]['login']}: {resumo_erro(erro)}")
+                registrar_falha(futures[future])
+            if erro is not None or future.result():
+                finalizados += 1
+                ao_progredir(finalizados, len(creds))
+
+    if shutdown_event.is_set():
+        logging.warning(f"EXECUÇÃO INTERROMPIDA: {finalizados} de {len(creds)} servidores finalizados. "
+                        "Rode de novo a mesma lista: o robô continua de onde parou.")
+    else:
+        logging.info("TODAS AS TAREFAS FORAM PROCESSADAS.")
+    if logins_falhos:
+        logging.warning(f"Total de logins com falha: {len(logins_falhos)}")
+    if clientes_com_erro:
+        logging.warning(f"Ficaram no computador por erro (não foram ao Drive): {', '.join(clientes_com_erro)}. "
+                        "Rode de novo: o robô só baixa o que falta.")
