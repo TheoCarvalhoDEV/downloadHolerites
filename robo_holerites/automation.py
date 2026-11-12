@@ -6,6 +6,7 @@ seguros e o `with Navegador(...)` fecha o Chrome no caminho de saída.
 """
 
 import base64
+import json
 import logging
 import os
 import re
@@ -31,9 +32,9 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
 
-from core import (PASTA_RETRATOS, carregar_checklist, enviar_para_drive, extrair_data_desc, ja_salvo,
+from core import (PASTA_RETRATOS, carregar_checklist, enviar_para_drive, extrair_data_desc, itens_mesano, ja_salvo,
                   nomear_holerites, pasta_do_cliente, resumo_erro, salvar_checklist, sanitizar_nome_pasta,
-                  vinculo_completo)
+                  texto_lista, vinculo_completo)
 
 # ==============================================================================
 # PORTAL: URLs E SELETORES (se o site mudar de layout, é aqui que se ajusta)
@@ -73,6 +74,69 @@ JS_CLICAR_LINK_HOLERITE = """
 # Anula window.print() para o modal cinza de impressão nunca abrir
 JS_ANULA_PRINT = "window.print = function() {};"
 
+# A tela de holerites é um app Angular que fala com a API do portal (/apiportalservidor/holerites...).
+# Roda antes do app e só OBSERVA: guarda o token da sessão e a lista de meses que o app pediu (/holerites/mesano),
+# para o robô pedir os PDFs direto, sem clicar mês a mês. Não altera nenhum pedido do app.
+JS_ESCUTA_API = r"""
+(() => {
+  window.__api = [];
+  const abrir = XMLHttpRequest.prototype.open, enviar = XMLHttpRequest.prototype.send,
+        cabecalho = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.open = function (metodo, url) {
+    this.__url = new URL(url, location.href).href;
+    return abrir.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+    if (k.toLowerCase() === 'authorization' && /^bearer /i.test(v)) window.__token = v;
+    return cabecalho.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function (corpo) {
+    const url = this.__url || '';
+    if (/\/apiportalservidor\/holerites\/mesano(\?|$)/.test(url)) {
+      this.addEventListener('loadend', () => {
+        let resposta = ''; try { resposta = this.responseText; } catch (e) {}
+        window.__api.push({url, corpo: typeof corpo === 'string' ? corpo : '', status: this.status, resposta});
+      });
+    }
+    return enviar.apply(this, arguments);
+  };
+})();
+"""
+
+# Vários holerites pela API AO MESMO TEMPO. Cada um = os mesmos 2 pedidos que o app faz: /holerites (traz a "ficha")
+# e /holerites/pdf (PDF em base64). Usa o token mais recente da página: se o app renovar a sessão, o robô acompanha.
+JS_PDFS_API = r"""
+const [api, alvos, pronto] = [arguments[0], arguments[1], arguments[arguments.length - 1]];
+const cab = {'Authorization': window.__token, 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*'};
+const pedir = async (url, corpo) => {
+  const r = await fetch(url, {method: 'POST', headers: cab, body: JSON.stringify(corpo)});
+  const t = await r.text();
+  let j = t; try { j = JSON.parse(t); } catch (e) {}
+  return {ok: r.ok, status: r.status, j};
+};
+const ficha = o => {
+  if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) {
+    if (k === 'ficha' && typeof v === 'number') return v;
+    const r = ficha(v); if (r !== undefined) return r;
+  }
+};
+const pdf64 = o => typeof o === 'string' ? (o.startsWith('JVBER') ? o : undefined)
+                 : (o && typeof o === 'object') ? Object.values(o).map(pdf64).find(x => x) : undefined;
+const um = async alvo => {
+  const h = await pedir(api.url, {numFolha: alvo.numFolha, matricula: api.matricula, vinculo: api.vinculo,
+                                  mesAno: alvo.mesAno, mesAnoString: alvo.mesAno, numPensionista: api.numPensionista});
+  if (!h.ok) return {status: h.status, erro: '/holerites respondeu ' + h.status};
+  const f = ficha(h.j);
+  if (f === undefined) return {status: h.status, erro: 'a ficha do holerite não veio'};
+  const p = await pedir(api.url + '/pdf', {matricula: api.matricula, vinculo: api.vinculo, mesAno: alvo.mesAno,
+                                           numeroFicha: f, numPensionista: api.numPensionista});
+  if (!p.ok) return {status: p.status, erro: '/holerites/pdf respondeu ' + p.status};
+  const b64 = pdf64(p.j);
+  return b64 ? {status: p.status, b64} : {status: p.status, erro: 'o PDF não veio na resposta'};
+};
+Promise.all(alvos.map(alvo => um(alvo).catch(e => ({status: 0, erro: String(e)})))).then(pronto);
+"""
+
 # Erros em que vale abrir um navegador novo e tentar de novo: rede instável, portal lento, Chrome travou/fechou
 ERROS_TRANSITORIOS = (WebDriverException, ConnectionError, TimeoutError, urllib3.exceptions.HTTPError)
 
@@ -80,6 +144,8 @@ ERROS_TRANSITORIOS = (WebDriverException, ConnectionError, TimeoutError, urllib3
 # Valores somam TODOS os navegadores. Se o portal voltar a bloquear, aumente; se ficar lento demais, diminua.
 INTERVALO_LOGIN_S = 10                    # entre um login e o próximo
 INTERVALO_PORTAL_S = 2                    # entre páginas/holerites pedidos ao portal
+INTERVALO_API_S = 1                       # entre holerites pedidos direto à API (2 pedidos leves, sem abrir página;
+                                          # no teste de 11/11/2026 o portal aceitou 10 pedidos juntos)
 PAUSAS_BLOQUEIO_S = (60, 180, 600, 1800)  # pausas seguidas ao detectar bloqueio; esgotou -> para a execução
 
 # ==============================================================================
@@ -149,6 +215,13 @@ class Ritmo:
 
 RITMO_LOGIN = Ritmo(INTERVALO_LOGIN_S)
 RITMO_PORTAL = Ritmo(INTERVALO_PORTAL_S)
+RITMO_API = Ritmo(INTERVALO_API_S)
+
+# Holerites pedidos à API ao mesmo tempo (executar_lote grava; a interface web deixa escolher).
+# ponytail: um lote por vez no portal, somando TODOS os navegadores: "5 de uma vez" = no máximo 5 no portal,
+# não 5 x navegadores. Se o portal aguentar mais, solte a trava (_lote_api) antes de subir o número.
+holerites_por_vez = 1
+_lote_api = threading.Lock()
 
 
 def pausar_portal(motivo: str) -> None:
@@ -378,17 +451,56 @@ def salvar_download(temp_dir: str, dest_dir: str, nome_final: str) -> bool:
     return True
 
 
+def gravar_pdf(caminho_pdf: str, dados: bytes) -> None:
+    os.makedirs(os.path.dirname(caminho_pdf), exist_ok=True)
+    # Grava em .tmp e renomeia: se o PC desligar no meio, não fica PDF pela metade contando como "já salvo"
+    with open(caminho_pdf + ".tmp", "wb") as f:
+        f.write(dados)
+    os.replace(caminho_pdf + ".tmp", caminho_pdf)
+    logging.info(f"Salvo com sucesso: {os.path.basename(caminho_pdf)}")
+
+
 def imprimir_pdf(driver, caminho_pdf: str) -> None:
     """Ctrl+P silencioso: salva a página atual em PDF A4, sem abrir a janela de impressão."""
     opcoes = PrintOptions()
     opcoes.background = True
     opcoes.page_width, opcoes.page_height = 21.0, 29.7  # A4 (cm), igual ao Ctrl+P
-    os.makedirs(os.path.dirname(caminho_pdf), exist_ok=True)
-    # Grava em .tmp e renomeia: se o PC desligar no meio, não fica PDF pela metade contando como "já salvo"
-    with open(caminho_pdf + ".tmp", "wb") as f:
-        f.write(base64.b64decode(driver.print_page(opcoes)))
-    os.replace(caminho_pdf + ".tmp", caminho_pdf)
-    logging.info(f"Salvo com sucesso: {os.path.basename(caminho_pdf)}")
+    gravar_pdf(caminho_pdf, base64.b64decode(driver.print_page(opcoes)))
+
+
+def dados_api(driver, vinculo: str) -> Optional[dict]:
+    """O que o app da tela pediu para montar a lista de meses DESTE vínculo, anotado por JS_ESCUTA_API.
+    None = não deu para usar a API (o robô baixa pela tela, clicando, como antes)."""
+    try:
+        anotados = driver.execute_script("return window.__api || []") or []
+    except WebDriverException:
+        return None
+    for p in reversed(anotados):  # o mais recente primeiro
+        try:
+            corpo, resposta = json.loads(p["corpo"]), json.loads(p["resposta"])
+            mesmo_vinculo = int(corpo["vinculo"]) == int(vinculo)
+        except (ValueError, TypeError, KeyError):
+            continue
+        # A lista de outro vínculo pode ter os mesmos meses: baixaria o holerite errado com o nome deste
+        if p.get("status") == 200 and mesmo_vinculo and (itens := itens_mesano(resposta)):
+            return {"url": p["url"].split("?")[0].removesuffix("/mesano"), "matricula": corpo.get("matricula"),
+                    "vinculo": corpo["vinculo"], "numPensionista": corpo.get("numPensionista"), "itens": itens}
+    return None
+
+
+def baixar_pdfs_api(driver, api: dict, alvos: list[dict]) -> list[tuple[bytes, str, int]]:
+    """Os holerites `alvos` pela API, todos ao mesmo tempo. Para cada um, na mesma ordem:
+    (PDF, "", status) ou (b"", motivo, status); status 0 = o portal não respondeu."""
+    driver.set_script_timeout(90 + 15 * len(alvos))
+    base = {k: api[k] for k in ("url", "matricula", "vinculo", "numPensionista")}
+    resultados = []
+    for r in driver.execute_async_script(JS_PDFS_API, base, alvos) or []:
+        dados = base64.b64decode(r["b64"]) if r.get("b64") else b""
+        if dados.startswith(b"%PDF"):
+            resultados.append((dados, "", r.get("status", 200)))
+        else:
+            resultados.append((b"", r.get("erro") or "a resposta não é um PDF", r.get("status", 0)))
+    return resultados
 
 
 # ==============================================================================
@@ -521,9 +633,48 @@ def baixar_vinculo(driver, wait, temp_dir: str, base_cli: str, nome: str, vincul
     logging.info(f"Vínculo {vinculo}: {len(holerites) - len(pendentes)}/{len(holerites)} já salvos, faltam {len(pendentes)}.")
 
     dest_dir = os.path.join(path_cli, f"Vínculo {vinculo}")
-    for h in pendentes:
-        RITMO_PORTAL.aguardar()  # cada holerite = consulta + PDF gerado no portal
+    # 1º pela API, em lotes (rápido); o que não der vai pela tela, clicando, como sempre.
+    # O nome do arquivo sai da lista da tela nos dois casos (retomada e Drive continuam iguais).
+    api = dados_api(driver, vinculo) if pendentes else None
+    pela_api = [h for h in pendentes if api and texto_lista(h["texto_original"]) in api["itens"]]
+    pela_tela = [h for h in pendentes if h not in pela_api]
+    if pela_api:
+        logging.info(f"Vínculo {vinculo}: {len(pela_api)} direto pela API do portal, {holerites_por_vez} de cada vez.")
+    for i in range(0, len(pela_api), holerites_por_vez):
+        lote = pela_api[i:i + holerites_por_vez]
+        while not _lote_api.acquire(timeout=1):
+            checar_parada()
         try:
+            RITMO_API.aguardar()
+            respostas = baixar_pdfs_api(driver, api, [api["itens"][texto_lista(h["texto_original"])] for h in lote])
+        except Exception as e:  # navegador travou/demorou: o lote todo tenta pela tela
+            respostas = [(b"", resumo_erro(e)[:120], -1)] * len(lote)
+        finally:
+            _lote_api.release()
+        bloqueio = ""
+        for h, (dados, motivo, status) in zip(lote, respostas):
+            if dados:
+                try:
+                    gravar_pdf(os.path.join(dest_dir, h["nome_final"]), dados)
+                    h["ok"] = True
+                except OSError as e:
+                    logging.error(f"Erro ao gravar {h['nome_final']} ({nome}): {e}")
+                    erros += 1
+            else:
+                logging.warning(f"{h['nome_final']} pela API falhou ({motivo}); vai pela tela.")
+                pela_tela.append(h)
+                if status in (0, 429, 502, 503, 504):  # sem resposta / excesso de acessos: provável bloqueio
+                    bloqueio = motivo
+        salvar_checklist(path_cli, estado)
+        if bloqueio:
+            pausar_portal(bloqueio)  # uma pausa por lote, não uma por holerite
+    pela_tela.sort(key=pendentes.index)
+    if pela_tela:
+        logging.info(f"Vínculo {vinculo}: {len(pela_tela)} pela tela (clicando).")
+
+    for h in pela_tela:
+        try:
+            RITMO_PORTAL.aguardar()  # cada holerite = consulta + PDF gerado no portal
             if not selecionar_holerite(driver, wait, h["texto_original"]):
                 logging.error(f"'{h['texto_original']}' não encontrado na lista ({nome}).")
                 erros += 1
@@ -643,7 +794,8 @@ def processar_login_worker(cred: dict, pasta_dia: str, max_tentativas_login: int
                 driver.set_page_load_timeout(45)
                 wait = WebDriverWait(driver, 30)
                 driver.set_window_size(1100, 900)
-                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": JS_ANULA_PRINT})
+                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument",
+                                       {"source": JS_ANULA_PRINT + JS_ESCUTA_API})
                 carregar_pagina(driver, URL_PORTAL, max_tentativas=3)
 
                 logging.info(f"Tentando login para CPF: {login} (Tentativa {tentativa}/{max_tentativas_login})...")
@@ -719,10 +871,13 @@ def processar_cliente(cred: dict, pasta_dia: str, enviar_drive: bool = True) -> 
 
 
 def executar_lote(creds: list[dict], base_dir: str, max_workers: int, enviar_drive: bool,
-                  ao_progredir: Callable[[int, int], None]) -> None:
-    """Roda todos os clientes em paralelo (um Chrome por thread).
+                  ao_progredir: Callable[[int, int], None], por_vez: int = 1) -> None:
+    """Roda todos os clientes em paralelo (um Chrome por thread), pedindo `por_vez` holerites à API de cada vez.
     ao_progredir(finalizados, total) a cada cliente que terminou; os interrompidos pela parada não contam."""
-    logging.info(f"Disparando automação com {max_workers} navegadores simultâneos...")
+    global holerites_por_vez
+    holerites_por_vez = max(1, int(por_vez))
+    logging.info(f"Disparando automação com {max_workers} navegadores simultâneos, "
+                 f"{holerites_por_vez} holerite(s) de cada vez pela API...")
     pasta_dia = os.path.join(base_dir, datetime.now().strftime("%d-%m-%Y"))  # pasta do dia em que a execução começou
     logging.info(f"Diretório de salvamento: {pasta_dia}")
     logging.info("Envio ao Drive: ATIVADO" if enviar_drive else "Envio ao Drive: DESATIVADO (pastas ficam na pasta de destino)")

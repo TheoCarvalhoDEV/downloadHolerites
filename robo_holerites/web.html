@@ -105,7 +105,7 @@
 <header class="topo">
   <span class="marca-bot">BOT</span>
   <span class="marca">SEPLAG MT</span>
-  <span class="versao">AUTOMAÇÃO WEB · TESTE</span>
+  <span class="versao">AUTOMAÇÃO WEB · v2 (lotes pela API)</span>
   <span class="espaco"></span>
   <span id="situacao" class="selo ok">● AGUARDANDO COMANDOS</span>
   <button id="tema" class="btn-pequeno">Modo claro</button>
@@ -122,6 +122,13 @@
           <button data-n="1" aria-pressed="false">1x</button><button data-n="2" aria-pressed="false">2x</button><button
             data-n="3" aria-pressed="true">3x</button><button data-n="5" aria-pressed="false">5x</button><button
             data-n="8" aria-pressed="false">8x</button>
+        </div>
+      </div>
+      <div class="linha">
+        <span>Holerites de uma vez:</span>
+        <div class="segmentos" id="por-vez" title="Quantos holerites o robô pede ao portal ao mesmo tempo (somando todos os navegadores)">
+          <button data-n="1" aria-pressed="false">1</button><button data-n="3" aria-pressed="false">3</button><button
+            data-n="5" aria-pressed="true">5</button><button data-n="10" aria-pressed="false">10</button>
         </div>
       </div>
       <label class="check"><input type="checkbox" id="drive" checked>
@@ -172,7 +179,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let fimLog = 0, navegadores = 3, situacaoAtual = 'aguardando';
+let fimLog = 0, navegadores = 3, porVez = 5, situacaoAtual = 'aguardando';
 
 const SITUACOES = {
   aguardando:    ['● AGUARDANDO COMANDOS', 'ok'],
@@ -303,17 +310,20 @@ $('creds').oninput = () => {
   if (situacaoAtual === 'aguardando') $('k-total').textContent = contarCredenciais();
 };
 
-for (const botao of document.querySelectorAll('#navegadores button')) {
-  botao.onclick = () => {
-    navegadores = Number(botao.dataset.n);
-    for (const b of document.querySelectorAll('#navegadores button')) b.setAttribute('aria-pressed', b === botao);
+function segmentos(id, escolher) {
+  const botoes = document.querySelectorAll(`#${id} button`);
+  for (const botao of botoes) botao.onclick = () => {
+    escolher(Number(botao.dataset.n));
+    for (const b of botoes) b.setAttribute('aria-pressed', b === botao);
   };
 }
+segmentos('navegadores', n => { navegadores = n; });
+segmentos('por-vez', n => { porVez = n; });
 
 $('iniciar').onclick = async () => {
   aviso('');
   const erro = await post('/api/iniciar', {
-    credenciais: $('creds').value, pasta: $('pasta').value, navegadores, drive: $('drive').checked,
+    credenciais: $('creds').value, pasta: $('pasta').value, navegadores, por_vez: porVez, drive: $('drive').checked,
   });
   if (erro) return aviso(erro);
   $('log').replaceChildren();  // como na versão desktop: console limpo a cada execução

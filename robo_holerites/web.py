@@ -60,19 +60,21 @@ def iniciar(dados: dict) -> Optional[str]:
         return "Nenhuma credencial válida. Use uma por linha: CPF;SENHA"
     pasta = str(dados.get("pasta") or "").strip() or PASTA_PADRAO
     navegadores = min(max(int(dados.get("navegadores", 3)), 1), 8)
+    por_vez = min(max(int(dados.get("por_vez", 5)), 1), 10)  # holerites pedidos à API ao mesmo tempo
     drive = bool(dados.get("drive", True))
 
     automation.preparar_execucao()
     progresso.update(total=len(creds), concluidos=0)
-    execucao = threading.Thread(target=rodar, args=(creds, pasta, navegadores, drive), daemon=True)
+    execucao = threading.Thread(target=rodar, args=(creds, pasta, navegadores, drive, por_vez), daemon=True)
     execucao.start()
     return None
 
 
-def rodar(creds: list[dict], pasta: str, navegadores: int, drive: bool) -> None:
+def rodar(creds: list[dict], pasta: str, navegadores: int, drive: bool, por_vez: int) -> None:
     try:
         automation.executar_lote(creds, pasta, navegadores, drive,
-                                 ao_progredir=lambda feitos, total: progresso.update(concluidos=feitos))
+                                 ao_progredir=lambda feitos, total: progresso.update(concluidos=feitos),
+                                 por_vez=por_vez)
     except Exception as e:
         logging.error(f"Execução abortada: {resumo_erro(e)}")
 

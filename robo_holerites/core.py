@@ -95,6 +95,24 @@ def nomear_holerites(vinculo: str, holerites: list[dict]) -> None:
             h["nome_final"] = f"{base}.pdf"
 
 
+def texto_lista(texto: str) -> str:
+    """Texto de um item da lista de meses com os espaços normalizados (para casar tela e API)."""
+    return " ".join(str(texto).split())
+
+
+def itens_mesano(resposta) -> dict:
+    """Lista de meses que a API do portal devolve em /holerites/mesano, por texto do item:
+    {"10/2026 - Folha Normal Outubro/2026": {"mesAno": "01/10/2026", "numFolha": 1}, ...}.
+    O "combo" da API é o mesmo texto da lista da tela: é por ele que cada holerite da tela acha o seu."""
+    itens = {}
+    for i in resposta if isinstance(resposta, list) else []:
+        try:
+            itens[texto_lista(i["combo"])] = {"mesAno": str(i["mesAno"]), "numFolha": int(i["numeroFolha"])}
+        except (KeyError, TypeError, ValueError):
+            continue
+    return itens
+
+
 # ==============================================================================
 # PASTAS, RETOMADA E CHECKLIST
 # ==============================================================================

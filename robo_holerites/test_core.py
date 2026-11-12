@@ -8,8 +8,9 @@ import time
 from datetime import datetime
 
 import automation
-from core import (VALIDADE_CHECKLIST, carregar_checklist, extrair_data_desc, ler_credenciais, nomear_holerites,
-                  pasta_do_cliente, salvar_checklist, sanitizar_nome_pasta, vinculo_completo)
+from core import (VALIDADE_CHECKLIST, carregar_checklist, extrair_data_desc, itens_mesano, ler_credenciais,
+                  nomear_holerites, pasta_do_cliente, salvar_checklist, sanitizar_nome_pasta, texto_lista,
+                  vinculo_completo)
 
 
 def item(texto):
@@ -133,6 +134,83 @@ def test_freio_do_portal():
     a.PAUSAS_BLOQUEIO_S = pausas_reais
     a.preparar_execucao()
     logging.disable(logging.NOTSET)
+
+
+def test_itens_mesano():
+    # formato real de /holerites/mesano (teste de 11/11/2026)
+    resposta = [{"numeroFolha": 1.0, "mesAno": "01/10/2026", "tipoFolha": "NORMAL",
+                 "combo": "10/2026 - Folha Normal  Outubro/2026"},
+                {"numeroFolha": 2.0, "mesAno": "01/04/2026", "tipoFolha": "NORMAL",
+                 "combo": "04/2026 - Folha Normal Abril/2026 (Complementar)"},
+                {"mesAno": "01/03/2026"}]  # incompleto: ignorado
+    assert itens_mesano(resposta) == {
+        "10/2026 - Folha Normal Outubro/2026": {"mesAno": "01/10/2026", "numFolha": 1},
+        "04/2026 - Folha Normal Abril/2026 (Complementar)": {"mesAno": "01/04/2026", "numFolha": 2}}
+    assert itens_mesano({"erro": "x"}) == {} and itens_mesano(None) == {}
+    assert texto_lista(" 10/2026 -  Folha\nNormal ") == "10/2026 - Folha Normal"
+
+
+def test_baixar_vinculo_api_e_tela():
+    """Pela API em lotes quando dá; se a API falha ou não tem o mês, pela tela. Bloqueio pausa o portal 1x por lote."""
+    a = automation
+    logging.disable(logging.CRITICAL)
+    textos = ["10/2026 - Folha Normal Outubro/2026", "09/2026 - Folha Normal Setembro/2026",
+              "08/2026 - Folha Normal Agosto/2026", "07/2026 - Folha Normal Julho/2026"]
+    api = {"url": "x", "matricula": "1", "vinculo": "88", "numPensionista": None, "itens": {
+        textos[0]: {"mesAno": "01/10/2026", "numFolha": 1},   # API entrega
+        textos[1]: {"mesAno": "01/09/2026", "numFolha": 1},   # API responde 503
+        textos[3]: {"mesAno": "01/07/2026", "numFolha": 1}}}  # API entrega; agosto nem está na API
+    clicados, pausas, lotes = [], [], []
+
+    def api_falsa(d, api, alvos):
+        lotes.append(len(alvos))
+        return [(b"", "/holerites respondeu 503", 503) if al["mesAno"] == "01/09/2026"
+                else (f"%PDF-1.4 {al['mesAno']}".encode(), "", 200) for al in alvos]
+
+    def salvar_falso(temp, dest, nome_final):
+        os.makedirs(dest, exist_ok=True)
+        open(os.path.join(dest, nome_final), "wb").close()
+        return True
+
+    class DriverFalso:
+        def set_window_size(self, *x): pass
+        def execute_script(self, *x): pass
+
+    trocas = {
+        "ler_lista_holerites": lambda d, w: ([item(t) for t in textos], True),
+        "dados_api": lambda d, v: api if v == "88" else None,
+        "baixar_pdfs_api": api_falsa,
+        "selecionar_holerite": lambda d, w, texto: clicados.append(texto) or True,
+        "clicar_elemento": lambda *x: None,
+        "salvar_download": salvar_falso,
+        "pausar_portal": pausas.append,
+        "RITMO_API": a.Ritmo(0), "RITMO_PORTAL": a.Ritmo(0),
+    }
+    originais = {k: getattr(a, k) for k in [*trocas, "holerites_por_vez"]}
+    try:
+        for k, v in trocas.items():
+            setattr(a, k, v)
+        for por_vez, lotes_esperados in ((5, [3]), (2, [2, 1]), (1, [1, 1, 1])):
+            a.holerites_por_vez = por_vez
+            clicados.clear(), pausas.clear(), lotes.clear()
+            with tempfile.TemporaryDirectory() as base:
+                nome = "CLIENTE_TESTE_ROBO_XYZ"
+                estado = {"holerites": {}, "retratos": {}}
+                erros = a.baixar_vinculo(DriverFalso(), None, base, base, nome, "88", estado)
+                assert erros == 0
+                assert lotes == lotes_esperados, (por_vez, lotes)  # julho, setembro e outubro pela API
+                assert clicados == [textos[2], textos[1]]  # agosto (fora da API) e setembro (API falhou), nessa ordem
+                assert pausas == ["/holerites respondeu 503"]  # uma pausa só
+                with open(os.path.join(base, nome, "Vínculo 88", "10 88 2026.pdf"), "rb") as f:
+                    assert f.read() == b"%PDF-1.4 01/10/2026"  # cada PDF no nome do seu mês
+                with open(os.path.join(base, nome, "Vínculo 88", "07 88 2026.pdf"), "rb") as f:
+                    assert f.read() == b"%PDF-1.4 01/07/2026"
+                assert all(h["ok"] for h in estado["holerites"]["88"]["itens"])
+                assert carregar_checklist(os.path.join(base, nome))["holerites"]["88"]["lido_em"]
+    finally:
+        for k, v in originais.items():
+            setattr(a, k, v)
+        logging.disable(logging.NOTSET)
 
 
 def test_progresso_ignora_interrompidos():
