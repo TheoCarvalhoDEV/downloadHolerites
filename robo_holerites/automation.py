@@ -6,6 +6,7 @@ seguros e o `with Navegador(...)` fecha o Chrome no caminho de saída.
 """
 
 import base64
+import json
 import logging
 import os
 import re
@@ -13,7 +14,7 @@ import shutil
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from tkinter import messagebox
 from typing import Callable, Optional
@@ -31,9 +32,9 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
 
-from core import (PASTA_RETRATOS, carregar_checklist, enviar_para_drive, extrair_data_desc, ja_salvo,
+from core import (PASTA_RETRATOS, carregar_checklist, enviar_para_drive, extrair_data_desc, itens_mesano, ja_salvo,
                   nomear_holerites, pasta_do_cliente, resumo_erro, salvar_checklist, sanitizar_nome_pasta,
-                  vinculo_completo)
+                  texto_lista, vinculo_completo)
 
 # ==============================================================================
 # PORTAL: URLs E SELETORES (se o site mudar de layout, é aqui que se ajusta)
@@ -73,6 +74,69 @@ JS_CLICAR_LINK_HOLERITE = """
 # Anula window.print() para o modal cinza de impressão nunca abrir
 JS_ANULA_PRINT = "window.print = function() {};"
 
+# A tela de holerites é um app Angular que fala com a API do portal (/apiportalservidor/holerites...).
+# Roda antes do app e só OBSERVA: guarda o token da sessão e a lista de meses que o app pediu (/holerites/mesano),
+# para o robô pedir os PDFs direto, sem clicar mês a mês. Não altera nenhum pedido do app.
+JS_ESCUTA_API = r"""
+(() => {
+  window.__api = [];
+  const abrir = XMLHttpRequest.prototype.open, enviar = XMLHttpRequest.prototype.send,
+        cabecalho = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.open = function (metodo, url) {
+    this.__url = new URL(url, location.href).href;
+    return abrir.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+    if (k.toLowerCase() === 'authorization' && /^bearer /i.test(v)) window.__token = v;
+    return cabecalho.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function (corpo) {
+    const url = this.__url || '';
+    if (/\/apiportalservidor\/holerites\/mesano(\?|$)/.test(url)) {
+      this.addEventListener('loadend', () => {
+        let resposta = ''; try { resposta = this.responseText; } catch (e) {}
+        window.__api.push({url, corpo: typeof corpo === 'string' ? corpo : '', status: this.status, resposta});
+      });
+    }
+    return enviar.apply(this, arguments);
+  };
+})();
+"""
+
+# Vários holerites pela API AO MESMO TEMPO. Cada um = os mesmos 2 pedidos que o app faz: /holerites (traz a "ficha")
+# e /holerites/pdf (PDF em base64). Usa o token mais recente da página: se o app renovar a sessão, o robô acompanha.
+JS_PDFS_API = r"""
+const [api, alvos, pronto] = [arguments[0], arguments[1], arguments[arguments.length - 1]];
+const cab = {'Authorization': window.__token, 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*'};
+const pedir = async (url, corpo) => {
+  const r = await fetch(url, {method: 'POST', headers: cab, body: JSON.stringify(corpo)});
+  const t = await r.text();
+  let j = t; try { j = JSON.parse(t); } catch (e) {}
+  return {ok: r.ok, status: r.status, j};
+};
+const ficha = o => {
+  if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) {
+    if (k === 'ficha' && typeof v === 'number') return v;
+    const r = ficha(v); if (r !== undefined) return r;
+  }
+};
+const pdf64 = o => typeof o === 'string' ? (o.startsWith('JVBER') ? o : undefined)
+                 : (o && typeof o === 'object') ? Object.values(o).map(pdf64).find(x => x) : undefined;
+const um = async alvo => {
+  const h = await pedir(api.url, {numFolha: alvo.numFolha, matricula: api.matricula, vinculo: api.vinculo,
+                                  mesAno: alvo.mesAno, mesAnoString: alvo.mesAno, numPensionista: api.numPensionista});
+  if (!h.ok) return {status: h.status, erro: '/holerites respondeu ' + h.status};
+  const f = ficha(h.j);
+  if (f === undefined) return {status: h.status, erro: 'a ficha do holerite não veio'};
+  const p = await pedir(api.url + '/pdf', {matricula: api.matricula, vinculo: api.vinculo, mesAno: alvo.mesAno,
+                                           numeroFicha: f, numPensionista: api.numPensionista});
+  if (!p.ok) return {status: p.status, erro: '/holerites/pdf respondeu ' + p.status};
+  const b64 = pdf64(p.j);
+  return b64 ? {status: p.status, b64} : {status: p.status, erro: 'o PDF não veio na resposta'};
+};
+Promise.all(alvos.map(alvo => um(alvo).catch(e => ({status: 0, erro: String(e)})))).then(pronto);
+"""
+
 # Erros em que vale abrir um navegador novo e tentar de novo: rede instável, portal lento, Chrome travou/fechou
 ERROS_TRANSITORIOS = (WebDriverException, ConnectionError, TimeoutError, urllib3.exceptions.HTTPError)
 
@@ -80,6 +144,8 @@ ERROS_TRANSITORIOS = (WebDriverException, ConnectionError, TimeoutError, urllib3
 # Valores somam TODOS os navegadores. Se o portal voltar a bloquear, aumente; se ficar lento demais, diminua.
 INTERVALO_LOGIN_S = 10                    # entre um login e o próximo
 INTERVALO_PORTAL_S = 2                    # entre páginas/holerites pedidos ao portal
+INTERVALO_API_S = 1                       # entre holerites pedidos direto à API (2 pedidos leves, sem abrir página;
+                                          # no teste de 11/11/2026 o portal aceitou 10 pedidos juntos)
 PAUSAS_BLOQUEIO_S = (60, 180, 600, 1800)  # pausas seguidas ao detectar bloqueio; esgotou -> para a execução
 
 # ==============================================================================
@@ -118,6 +184,38 @@ def registrar_falha(cred: dict) -> None:
             logins_falhos.append(cred)
 
 
+# Situação de cada cliente, por login (a interface web mostra numa tabela; a desktop não usa).
+# status: fila, login, manual, holerites, retratos, drive, concluido, erro_senha, erro_parcial, erro, interrompido
+clientes: dict[str, dict] = {}
+_clientes_lock = threading.Lock()
+contexto = threading.local()  # .login = cliente que ESTA thread está processando (para marcar() e o log de cada um)
+EM_ANDAMENTO = ("login", "manual", "holerites", "retratos", "drive")
+ZERADO = {"status": "fila", "vinculos": 0, "h_total": 0, "h_feitos": 0, "r_total": 0, "r_feitos": 0, "motivo": ""}
+
+
+def novo_cliente(login: str) -> None:
+    """Entra na lista (ou volta para a fila, se já estava), guardando o nome e a pasta já conhecidos."""
+    with _clientes_lock:
+        clientes.setdefault(login, {"nome": "", "pasta": ""}).update(ZERADO)
+
+
+def marcar(login: Optional[str] = None, **campos) -> None:
+    """Atualiza a situação do cliente desta thread (ou de `login`)."""
+    with _clientes_lock:
+        c = clientes.get(login or getattr(contexto, "login", None))
+        if c is not None:
+            c.update(campos)
+
+
+def somar(**campos: int) -> None:
+    """Soma nos contadores do cliente desta thread (holerites/retratos feitos, vínculos...)."""
+    with _clientes_lock:
+        c = clientes.get(getattr(contexto, "login", None))
+        if c is not None:
+            for k, v in campos.items():
+                c[k] = c.get(k, 0) + v
+
+
 # ==============================================================================
 # FREIO DO PORTAL (evita bloqueio do IP por excesso de acessos)
 # ==============================================================================
@@ -149,6 +247,13 @@ class Ritmo:
 
 RITMO_LOGIN = Ritmo(INTERVALO_LOGIN_S)
 RITMO_PORTAL = Ritmo(INTERVALO_PORTAL_S)
+RITMO_API = Ritmo(INTERVALO_API_S)
+
+# Holerites pedidos à API ao mesmo tempo (executar_lote grava; a interface web deixa escolher).
+# ponytail: um lote por vez no portal, somando TODOS os navegadores: "5 de uma vez" = no máximo 5 no portal,
+# não 5 x navegadores. Se o portal aguentar mais, solte a trava (_lote_api) antes de subir o número.
+holerites_por_vez = 1  # 0 = todos os que faltam no vínculo, num pedido só (2 x N pedidos juntos: o maior risco de bloqueio)
+_lote_api = threading.Lock()
 
 
 def pausar_portal(motivo: str) -> None:
@@ -378,17 +483,56 @@ def salvar_download(temp_dir: str, dest_dir: str, nome_final: str) -> bool:
     return True
 
 
+def gravar_pdf(caminho_pdf: str, dados: bytes) -> None:
+    os.makedirs(os.path.dirname(caminho_pdf), exist_ok=True)
+    # Grava em .tmp e renomeia: se o PC desligar no meio, não fica PDF pela metade contando como "já salvo"
+    with open(caminho_pdf + ".tmp", "wb") as f:
+        f.write(dados)
+    os.replace(caminho_pdf + ".tmp", caminho_pdf)
+    logging.info(f"Salvo com sucesso: {os.path.basename(caminho_pdf)}")
+
+
 def imprimir_pdf(driver, caminho_pdf: str) -> None:
     """Ctrl+P silencioso: salva a página atual em PDF A4, sem abrir a janela de impressão."""
     opcoes = PrintOptions()
     opcoes.background = True
     opcoes.page_width, opcoes.page_height = 21.0, 29.7  # A4 (cm), igual ao Ctrl+P
-    os.makedirs(os.path.dirname(caminho_pdf), exist_ok=True)
-    # Grava em .tmp e renomeia: se o PC desligar no meio, não fica PDF pela metade contando como "já salvo"
-    with open(caminho_pdf + ".tmp", "wb") as f:
-        f.write(base64.b64decode(driver.print_page(opcoes)))
-    os.replace(caminho_pdf + ".tmp", caminho_pdf)
-    logging.info(f"Salvo com sucesso: {os.path.basename(caminho_pdf)}")
+    gravar_pdf(caminho_pdf, base64.b64decode(driver.print_page(opcoes)))
+
+
+def dados_api(driver, vinculo: str) -> Optional[dict]:
+    """O que o app da tela pediu para montar a lista de meses DESTE vínculo, anotado por JS_ESCUTA_API.
+    None = não deu para usar a API (o robô baixa pela tela, clicando, como antes)."""
+    try:
+        anotados = driver.execute_script("return window.__api || []") or []
+    except WebDriverException:
+        return None
+    for p in reversed(anotados):  # o mais recente primeiro
+        try:
+            corpo, resposta = json.loads(p["corpo"]), json.loads(p["resposta"])
+            mesmo_vinculo = int(corpo["vinculo"]) == int(vinculo)
+        except (ValueError, TypeError, KeyError):
+            continue
+        # A lista de outro vínculo pode ter os mesmos meses: baixaria o holerite errado com o nome deste
+        if p.get("status") == 200 and mesmo_vinculo and (itens := itens_mesano(resposta)):
+            return {"url": p["url"].split("?")[0].removesuffix("/mesano"), "matricula": corpo.get("matricula"),
+                    "vinculo": corpo["vinculo"], "numPensionista": corpo.get("numPensionista"), "itens": itens}
+    return None
+
+
+def baixar_pdfs_api(driver, api: dict, alvos: list[dict]) -> list[tuple[bytes, str, int]]:
+    """Os holerites `alvos` pela API, todos ao mesmo tempo. Para cada um, na mesma ordem:
+    (PDF, "", status) ou (b"", motivo, status); status 0 = o portal não respondeu."""
+    driver.set_script_timeout(90 + 15 * len(alvos))
+    base = {k: api[k] for k in ("url", "matricula", "vinculo", "numPensionista")}
+    resultados = []
+    for r in driver.execute_async_script(JS_PDFS_API, base, alvos) or []:
+        dados = base64.b64decode(r["b64"]) if r.get("b64") else b""
+        if dados.startswith(b"%PDF"):
+            resultados.append((dados, "", r.get("status", 200)))
+        else:
+            resultados.append((b"", r.get("erro") or "a resposta não é um PDF", r.get("status", 0)))
+    return resultados
 
 
 # ==============================================================================
@@ -444,7 +588,9 @@ def abrir_tela_holerites(driver, wait, login: str) -> None:
         time.sleep(2)
     else:
         logging.warning(f"Não foi possível clicar automaticamente em [Holerite] para {login}. Aguardando ação manual...")
+        marcar(status="manual")
         pedir_clique_manual(login)
+        marcar(status="login")
 
 
 def _clique_manual_tk(login: str) -> None:
@@ -519,11 +665,53 @@ def baixar_vinculo(driver, wait, temp_dir: str, base_cli: str, nome: str, vincul
     salvar_checklist(path_cli, estado)
     pendentes = [h for h in holerites if not h["ok"]]
     logging.info(f"Vínculo {vinculo}: {len(holerites) - len(pendentes)}/{len(holerites)} já salvos, faltam {len(pendentes)}.")
+    somar(h_total=len(holerites), h_feitos=len(holerites) - len(pendentes))
 
     dest_dir = os.path.join(path_cli, f"Vínculo {vinculo}")
-    for h in pendentes:
-        RITMO_PORTAL.aguardar()  # cada holerite = consulta + PDF gerado no portal
+    # 1º pela API, em lotes (rápido); o que não der vai pela tela, clicando, como sempre.
+    # O nome do arquivo sai da lista da tela nos dois casos (retomada e Drive continuam iguais).
+    api = dados_api(driver, vinculo) if pendentes else None
+    pela_api = [h for h in pendentes if api and texto_lista(h["texto_original"]) in api["itens"]]
+    pela_tela = [h for h in pendentes if h not in pela_api]
+    por_vez = holerites_por_vez or len(pela_api) or 1
+    if pela_api:
+        logging.info(f"Vínculo {vinculo}: {len(pela_api)} direto pela API do portal, {por_vez} de cada vez.")
+    for i in range(0, len(pela_api), por_vez):
+        lote = pela_api[i:i + por_vez]
+        while not _lote_api.acquire(timeout=1):
+            checar_parada()
         try:
+            RITMO_API.aguardar()
+            respostas = baixar_pdfs_api(driver, api, [api["itens"][texto_lista(h["texto_original"])] for h in lote])
+        except Exception as e:  # navegador travou/demorou: o lote todo tenta pela tela
+            respostas = [(b"", resumo_erro(e)[:120], -1)] * len(lote)
+        finally:
+            _lote_api.release()
+        bloqueio = ""
+        for h, (dados, motivo, status) in zip(lote, respostas):
+            if dados:
+                try:
+                    gravar_pdf(os.path.join(dest_dir, h["nome_final"]), dados)
+                    h["ok"] = True
+                    somar(h_feitos=1)
+                except OSError as e:
+                    logging.error(f"Erro ao gravar {h['nome_final']} ({nome}): {e}")
+                    erros += 1
+            else:
+                logging.warning(f"{h['nome_final']} pela API falhou ({motivo}); vai pela tela.")
+                pela_tela.append(h)
+                if status in (0, 429, 502, 503, 504):  # sem resposta / excesso de acessos: provável bloqueio
+                    bloqueio = motivo
+        salvar_checklist(path_cli, estado)
+        if bloqueio:
+            pausar_portal(bloqueio)  # uma pausa por lote, não uma por holerite
+    pela_tela.sort(key=pendentes.index)
+    if pela_tela:
+        logging.info(f"Vínculo {vinculo}: {len(pela_tela)} pela tela (clicando).")
+
+    for h in pela_tela:
+        try:
+            RITMO_PORTAL.aguardar()  # cada holerite = consulta + PDF gerado no portal
             if not selecionar_holerite(driver, wait, h["texto_original"]):
                 logging.error(f"'{h['texto_original']}' não encontrado na lista ({nome}).")
                 erros += 1
@@ -534,6 +722,7 @@ def baixar_vinculo(driver, wait, temp_dir: str, base_cli: str, nome: str, vincul
 
             if salvar_download(temp_dir, dest_dir, h["nome_final"]):
                 h["ok"] = True
+                somar(h_feitos=1)
                 salvar_checklist(path_cli, estado)
             else:
                 erros += 1
@@ -555,6 +744,9 @@ def baixar_holerites(driver, wait, temp_dir: str, base_cli: str, nome: str, esta
     if completos:
         logging.info(f"{nome}: vínculo(s) {', '.join(sorted(completos))} completo(s) no checklist; "
                      "indo direto ao que falta.")
+    for v in completos:
+        n = len(estado["holerites"][v]["itens"])
+        somar(vinculos=1, h_total=n, h_feitos=n)
     vinculos, erros = set(), 0
 
     while True:
@@ -564,6 +756,7 @@ def baixar_holerites(driver, wait, temp_dir: str, base_cli: str, nome: str, esta
             break
         vinculos.add(vinculo)
         if vinculo not in completos:
+            somar(vinculos=1)
             erros += baixar_vinculo(driver, wait, temp_dir, base_cli, nome, vinculo, estado)
 
         if not trocar_vinculo(driver, wait, lambda v: v not in vinculos and v not in completos):
@@ -591,6 +784,7 @@ def baixar_retratos(driver, wait, base_dir: str, nome: str, vinculos: set, estad
     estado["retratos"] = {v: v not in faltando for v in vinculos}
     salvar_checklist(path_cli, estado)
     logging.info(f"Retratos de {nome}: {len(vinculos) - len(faltando)}/{len(vinculos)} já salvos, faltam {len(faltando)}.")
+    marcar(status="retratos", r_total=len(vinculos), r_feitos=len(vinculos) - len(faltando))
     falhas = Counter()  # vínculo -> tentativas que deram erro
     alvo = None  # vínculo para o qual acabou de trocar (no começo: onde os holerites terminaram)
     for _ in range(2 * len(faltando) + 1):  # limite de voltas: nunca fica em loop
@@ -602,6 +796,7 @@ def baixar_retratos(driver, wait, base_dir: str, nome: str, vinculos: set, estad
             if vinculo in faltando:
                 imprimir_pdf(driver, os.path.join(path_cli, PASTA_RETRATOS, f"{vinculo}.pdf"))
                 faltando.discard(vinculo)
+                somar(r_feitos=1)
                 estado["retratos"][vinculo] = True
                 salvar_checklist(path_cli, estado)
             elif alvo:
@@ -633,6 +828,7 @@ def processar_login_worker(cred: dict, pasta_dia: str, max_tentativas_login: int
 
     for tentativa in range(1, max_tentativas_login + 1):
         RITMO_LOGIN.aguardar()  # logins espaçados: muitos seguidos (ainda mais com senha errada) bloqueiam o IP
+        marcar(**{**ZERADO, "status": "login"})  # nova tentativa recomeça a contagem
         os.makedirs(pasta_dia, exist_ok=True)
         temp_dir = os.path.join(pasta_dia, f"TEMP_{login}_{threading.current_thread().name}_{tentativa}")
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -643,7 +839,8 @@ def processar_login_worker(cred: dict, pasta_dia: str, max_tentativas_login: int
                 driver.set_page_load_timeout(45)
                 wait = WebDriverWait(driver, 30)
                 driver.set_window_size(1100, 900)
-                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": JS_ANULA_PRINT})
+                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument",
+                                       {"source": JS_ANULA_PRINT + JS_ESCUTA_API})
                 carregar_pagina(driver, URL_PORTAL, max_tentativas=3)
 
                 logging.info(f"Tentando login para CPF: {login} (Tentativa {tentativa}/{max_tentativas_login})...")
@@ -652,6 +849,8 @@ def processar_login_worker(cred: dict, pasta_dia: str, max_tentativas_login: int
                 if not ok:
                     logging.error(f"Credenciais inválidas para CPF: {login}")
                     registrar_falha(cred)
+                    marcar(status="erro_senha", motivo="O portal recusou a senha. Confira com o cliente, corrija na "
+                                                       "lista (Adicionar servidores) e tente de novo.")
                     return None
 
                 abrir_tela_holerites(driver, wait, login)
@@ -660,6 +859,7 @@ def processar_login_worker(cred: dict, pasta_dia: str, max_tentativas_login: int
                 nome = obter_nome_cliente(wait, login)
                 base_cli = pasta_do_cliente(pasta_dia, nome)
                 path_cli = os.path.join(base_cli, nome)
+                marcar(nome=nome, pasta=path_cli, status="holerites")
                 if base_cli != pasta_dia:
                     logging.info(f"{nome}: continuando na pasta onde ficou incompleto: {path_cli}")
                 try:
@@ -689,21 +889,58 @@ def processar_login_worker(cred: dict, pasta_dia: str, max_tentativas_login: int
                 continue
             logging.error(f"Erro crítico no processamento de {login}: {resumo_erro(e)}")
             registrar_falha(cred)
+            marcar(status="erro", motivo=f"O robô parou neste servidor: {resumo_erro(e)[:200]}. Tente de novo: "
+                                         "ele baixa só o que falta.")
             return None
         finally:
             # Roda depois do `with`: o Chrome já fechou e soltou os arquivos da pasta temporária
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+# Fila do lote em andamento: os navegadores tiram dela; adicionar_ao_lote põe no fim (cliente novo ou "Tentar de novo")
+_fila: list[dict] = []
+_fila_lock = threading.Lock()
+_navegadores_ativos = 0
+_contagem = {"total": 0, "finalizados": 0}
+
+
+def adicionar_ao_lote(cred: dict) -> bool:
+    """Põe o cliente no lote que está rodando. False = não há lote rodando (ele espera o próximo Iniciar)."""
+    with _fila_lock:
+        # Só entra se ainda há navegador no laço: ele confere a fila de novo antes de sair
+        if _navegadores_ativos <= 0 or shutdown_event.is_set():
+            return False
+        novo_cliente(cred["login"])
+        for c in _fila:  # já estava esperando a vez: só atualiza (senha corrigida, por exemplo)
+            if c["login"] == cred["login"]:
+                c.update(cred)
+                return True
+        _fila.append(cred)
+        _contagem["total"] += 1
+        return True
+
+
+def _marcar_interrompido() -> None:
+    with _clientes_lock:
+        c = clientes.get(getattr(contexto, "login", None))
+        if c is not None and c["status"] in EM_ANDAMENTO:
+            c["status"] = "interrompido"
+
+
 def processar_cliente(cred: dict, pasta_dia: str, enviar_drive: bool = True) -> bool:
     """Processa o cliente e, se holerites e retratos saíram sem erro, envia a pasta ao Drive (quando ativado).
     Devolve False se a parada o interrompeu no meio: esse cliente não conta como finalizado no progresso."""
+    contexto.login = cred["login"]
     try:
         res = processar_login_worker(cred, pasta_dia)
     except Interrompido:
+        _marcar_interrompido()
         return False
     if shutdown_event.is_set():
-        return cred in logins_falhos  # senha errada antes da parada terminou; o resto ficou pela metade
+        if cred in logins_falhos:
+            return True  # senha errada antes da parada: esse terminou
+        _marcar_interrompido()  # o resto ficou pela metade
+        return False
     if not res:
         return True  # login inválido ou erro crítico: terminou (como falha)
     path_cli, erros = res
@@ -711,36 +948,78 @@ def processar_cliente(cred: dict, pasta_dia: str, enviar_drive: bool = True) -> 
     if erros:
         logging.warning(f"{nome}: {erros} erro(s) — pasta mantida no computador, não enviada ao Drive.")
         clientes_com_erro.append(nome)
+        marcar(status="erro_parcial", motivo=f"{erros} item(ns) não baixaram. A pasta ficou no computador e não foi "
+                                             "ao Drive. Tente de novo: o robô baixa só o que falta.")
     elif enviar_drive:
-        enviar_para_drive(path_cli)
+        marcar(status="drive")
+        local = enviar_para_drive(path_cli)
+        if local:
+            marcar(status="concluido", pasta=local)
+        else:
+            marcar(status="erro_parcial", motivo="Não foi possível enviar ao Drive. A pasta ficou no computador; "
+                                                 "o motivo está no registro.")
     else:
         logging.info(f"{nome}: concluído. Envio ao Drive desativado — pasta mantida em {path_cli}.")
+        marcar(status="concluido")
     return True
 
 
 def executar_lote(creds: list[dict], base_dir: str, max_workers: int, enviar_drive: bool,
-                  ao_progredir: Callable[[int, int], None]) -> None:
-    """Roda todos os clientes em paralelo (um Chrome por thread).
+                  ao_progredir: Callable[[int, int], None], por_vez: int = 1) -> None:
+    """Roda todos os clientes em paralelo (um Chrome por thread), pedindo `por_vez` holerites à API de cada vez.
     ao_progredir(finalizados, total) a cada cliente que terminou; os interrompidos pela parada não contam."""
-    logging.info(f"Disparando automação com {max_workers} navegadores simultâneos...")
+    global holerites_por_vez
+    holerites_por_vez = max(0, int(por_vez))
+    logging.info(f"Disparando automação com {max_workers} navegadores simultâneos, "
+                 f"{holerites_por_vez or 'todos os'} holerite(s) de cada vez pela API...")
     pasta_dia = os.path.join(base_dir, datetime.now().strftime("%d-%m-%Y"))  # pasta do dia em que a execução começou
     logging.info(f"Diretório de salvamento: {pasta_dia}")
     logging.info("Envio ao Drive: ATIVADO" if enviar_drive else "Envio ao Drive: DESATIVADO (pastas ficam na pasta de destino)")
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(processar_cliente, c, pasta_dia, enviar_drive): c for c in creds}
-        finalizados = 0
-        for future in as_completed(futures):
-            erro = future.exception()
-            if erro is not None:  # erro fora dos tratamentos do worker (ex.: sem permissão na pasta)
-                logging.error(f"Erro inesperado no processamento de {futures[future]['login']}: {resumo_erro(erro)}")
-                registrar_falha(futures[future])
-            if erro is not None or future.result():
-                finalizados += 1
-                ao_progredir(finalizados, len(creds))
+    global _navegadores_ativos
+    for c in creds:
+        novo_cliente(c["login"])
+    with _fila_lock:
+        _fila[:] = list(creds)
+        _navegadores_ativos = max_workers
+        _contagem.update(total=len(creds), finalizados=0)
+
+    def navegador():
+        """Cada tarefa do pool = um Chrome: pega o próximo cliente da fila até ela acabar (ou o usuário parar)."""
+        global _navegadores_ativos
+        saiu = False
+        try:
+            while True:
+                with _fila_lock:
+                    if not _fila or shutdown_event.is_set():
+                        _navegadores_ativos -= 1  # no mesmo trecho travado: adicionar_ao_lote não perde ninguém
+                        saiu = True
+                        return
+                    cred = _fila.pop(0)
+                try:
+                    terminou = processar_cliente(cred, pasta_dia, enviar_drive)
+                except Exception as e:  # erro fora dos tratamentos do worker (ex.: sem permissão na pasta)
+                    logging.error(f"Erro inesperado no processamento de {cred['login']}: {resumo_erro(e)}")
+                    registrar_falha(cred)
+                    marcar(cred["login"], status="erro", motivo=f"Erro inesperado: {resumo_erro(e)[:200]}")
+                    terminou = True
+                if terminou:
+                    with _fila_lock:
+                        _contagem["finalizados"] += 1
+                        feitos, total = _contagem["finalizados"], _contagem["total"]
+                    ao_progredir(feitos, total)
+        finally:
+            if not saiu:
+                with _fila_lock:
+                    _navegadores_ativos -= 1
+
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="navegador") as executor:
+        for _ in range(max_workers):
+            executor.submit(navegador)
+    finalizados, total = _contagem["finalizados"], _contagem["total"]
 
     if shutdown_event.is_set():
-        logging.warning(f"EXECUÇÃO INTERROMPIDA: {finalizados} de {len(creds)} servidores finalizados. "
+        logging.warning(f"EXECUÇÃO INTERROMPIDA: {finalizados} de {total} servidores finalizados. "
                         "Rode de novo a mesma lista: o robô continua de onde parou.")
     else:
         logging.info("TODAS AS TAREFAS FORAM PROCESSADAS.")
