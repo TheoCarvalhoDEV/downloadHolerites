@@ -33,17 +33,187 @@ def sanitizar_nome_pasta(nome: str) -> str:
     return " ".join(re.sub(r'[<>:"/\\|?*]', "", sem_acento).split())
 
 
-def ler_credenciais(texto: str) -> list[dict]:
-    """Uma credencial por linha: CPF;SENHA, CPF,SENHA ou CPF<TAB>SENHA. Ignora linhas vazias e com #."""
-    creds = []
-    for linha in texto.splitlines():
-        linha = linha.strip()
+# ---- Leitura das credenciais: a lista chega de todo jeito (lista do escritório, WhatsApp, e-mail, planilha) ----
+_LETRA = "A-Za-zÀ-ÿ"
+# Rótulo = palavra solta (não pega "Senha@123" nem "Pass2024", que são senhas), com negrito do WhatsApp em volta
+_RE_ROTULO = re.compile(
+    r"(?<![^\s|;,(\[*_~])[*_~]*(?P<rot>matr[íi]cula|matr|mat|cpf|login|usu[áa]rio|user|senha|password|pass|pwd|nome"
+    r"|[ms](?=\s*[:=]))"  # "M: 70412" / "S: abc": letra sozinha só vale com dois-pontos (não pega o "S" de "Maria S Souza")
+    r"\.?(?=[\s:=\-–*_~]|$)[*_~]*\s*(?P<sep>[:=\-–])?\s*[*_~]*\s*", re.IGNORECASE)
+_TIPO = {"senha": "senha", "password": "senha", "pass": "senha", "pwd": "senha", "s": "senha", "nome": "nome"}
+_RE_CPF = re.compile(r"\d{3}\.?\d{3}\.?\d{3}-?\d{2}")
+_RE_LIXO_INICIO = re.compile(  # cabeçalho de mensagem do WhatsApp, numeração "[001]" / "1." e marcadores
+    r"^\s*(?:\[[^\]]*\d{1,2}:\d{2}[^\]]*\]\s*[^:]{1,40}:\s*"            # [11/11/2026, 10:32] Fulano:
+    r"|\d{1,2}/\d{1,2}/\d{2,4},?\s+\d{1,2}:\d{2}\s*-\s*[^:]{1,40}:\s*)?"  # 11/11/2026 10:32 - Fulano:
+    r"(?:\[\d{1,4}\]\s*|\(\d{1,4}\)\s*|\d{1,3}[.)]\s+|[-•▪➤]\s+)?")
+
+
+def _login(valor: str) -> str:
+    """CPF com pontos e traço vira só números; matrícula fica como veio."""
+    return re.sub(r"\D", "", valor) if _RE_CPF.fullmatch(valor) else valor
+
+
+def _parece_login(t: str) -> bool:
+    return bool(re.fullmatch(r"\d{4,14}", t) or _RE_CPF.fullmatch(t))
+
+
+def _parece_nome(t: str) -> bool:
+    return bool(re.fullmatch(rf"[{_LETRA}][{_LETRA}'.\- ]+", t))
+
+
+def _sem_enfeite(v: str) -> str:
+    v = v.rstrip(",")
+    return v[1:-1] if len(v) > 2 and v[0] == v[-1] and v[0] in "*_~\"'" else v
+
+
+_RE_NUMERO_LOGIN = re.compile(r"(?<![\w.])(\d{3}\.\d{3}\.\d{3}-\d{2}|\d{4,14})(?![\w.])")
+
+
+def _rotulados(linha: str) -> tuple[list[tuple[str, str]], bool]:
+    """Campos com rótulo ("Matrícula: 229211", "Senha: abc", "Nome: Fulano"), na ordem da linha.
+    Devolve (campos, tinha_rotulo); tinha_rotulo sem campos = linha de cabeçalho ("CPF;SENHA")."""
+    marcas = list(_RE_ROTULO.finditer(linha))
+    campos, ocupado = [], [(m.start(), m.end()) for m in marcas]
+    for k, m in enumerate(marcas):
+        tipo, resto = _TIPO.get(m["rot"].lower(), "login"), linha[m.end():]
+        valor, v = "", None
+        if tipo == "login":
+            v = re.match(r"\d[\d.\-]*\d|\d", resto)
+            valor = _login(v.group().rstrip(".-")) if v else ""
+        elif tipo == "senha":
+            v = re.match(r"[^\s|;]+", resto)
+            valor = _sem_enfeite(v.group()) if v and not _RE_ROTULO.match(v.group()) else ""
+            # "senha" sem dois-pontos só vale se a linha tem login ("matrícula 229211 senha abc"), não em
+            # frases como "segue a senha do cliente"
+            if valor and not m["sep"] and not any(t == "login" for t, _ in campos) and not _RE_NUMERO_LOGIN.search(
+                    linha[:m.start()] + " " + linha[m.end() + v.end():]):
+                valor = ""
+        elif m["sep"]:  # nome: só com dois-pontos, até o próximo rótulo ou separador
+            fim = marcas[k + 1].start() if k + 1 < len(marcas) else len(linha)
+            valor = re.split(r"[|;\t]", linha[m.end():fim])[0].strip(" -,")
+            valor = valor if re.search(f"[{_LETRA}]", valor) else ""
+        if valor:
+            campos.append((tipo, valor))
+            if v:
+                ocupado.append((m.end() + v.start(), m.end() + v.end()))
+    tipos = {t for t, _ in campos}
+    if "senha" in tipos and "login" not in tipos:  # "229211 senha abc123": login sem rótulo na mesma linha
+        for n in _RE_NUMERO_LOGIN.finditer(linha):
+            if not any(a < n.end() and n.start() < b for a, b in ocupado):
+                campos.insert(0, ("login", _login(n.group())))
+                break
+    if campos and "nome" not in tipos:  # "Fulano de Tal | Matrícula: ... | Senha: ..."
+        antes = re.split(r"[|;\t]", linha[:marcas[0].start()])[0].strip(" -,") if marcas else ""
+        if _parece_nome(antes):
+            campos.insert(0, ("nome", antes))
+    return campos, bool(marcas)
+
+
+def _colunas(linha: str) -> Optional[dict]:
+    """Cabeçalho de planilha ("Nome | Telefone | CPF | Senha"): em que coluna está cada coisa."""
+    partes = _dividir(linha)
+    achar = lambda tipo: next((k for k, p in enumerate(partes)  # noqa: E731
+                               if (m := _RE_ROTULO.fullmatch(p.strip())) and _TIPO.get(m["rot"].lower(), "login") == tipo), None)
+    login, senha = achar("login"), achar("senha")
+    if len(partes) < 2 or login is None or senha is None:
+        return None
+    return {"n": len(partes), "login": login, "senha": senha, "nome": achar("nome"), "cpf": "cpf" in partes[login].lower()}
+
+
+def _dividir(linha: str) -> list[str]:
+    """Separa a linha pelo separador mais forte que ela tiver: ; tab |, depois vírgula, " - ", espaço."""
+    for sep in (r"[;\t|]", r",", r"\s+[-–/]\s+"):
+        partes = [p.strip() for p in re.split(sep, linha) if p.strip()]
+        if len(partes) >= 2:
+            return partes
+    return linha.split()
+
+
+def analisar_credenciais(texto: str) -> tuple[list[dict], list[str]]:
+    """Acha login e senha em texto colado de qualquer jeito. Devolve (credenciais, linhas não entendidas).
+
+    Entende: a lista do escritório ("[001] Fulano | Matrícula: 229211 | Senha: abc"), rótulos em uma ou em
+    várias linhas ("CPF: 123.456.789-01" e na linha de baixo "Senha: abc"), mensagens do WhatsApp, colunas
+    copiadas do Excel (com ou sem nome), LOGIN;SENHA com ; , tab | ou espaço, e login numa linha com a senha
+    na de baixo. Login sem rótulo = número de 4 a 14 dígitos (há matrícula de 4) ou CPF. Mesmo login duas vezes: vale a última senha.
+    ponytail: heurística; a janela mostra o que foi entendido antes de adicionar.
+    """
+    achados: dict[str, dict] = {}
+    nao_entendidas: list[str] = []
+    pend: dict[str, str] = {}  # campos com rótulo ainda sem par (podem vir em linhas diferentes)
+    sozinho: Optional[tuple[str, str, str]] = None  # (login, nome, linha) de uma linha que só tinha o login
+    colunas: Optional[dict] = None  # cabeçalho de planilha visto (diz qual coluna é login/senha/nome)
+
+    def guardar(login: str, senha: str, nome: str = "") -> None:
+        nome = nome or pend.pop("nome", "")
+        achados[login] = {"login": login, "password": senha, **({"nome": nome} if nome else {})}
+
+    def soltar_sozinho() -> None:
+        nonlocal sozinho
+        if sozinho:
+            nao_entendidas.append(f"{sozinho[2]}  (login sem senha)")
+            sozinho = None
+
+    for bruta in texto.splitlines():
+        linha = _RE_LIXO_INICIO.sub("", bruta.strip(), count=1).strip()
         if not linha or linha.startswith("#"):
             continue
-        partes = [p.strip() for p in re.split(r"[;,\t]", linha)]
-        if len(partes) >= 2 and partes[0] and partes[1]:
-            creds.append({"login": partes[0], "password": partes[1]})
-    return creds
+        campos, tinha_rotulo = _rotulados(linha)
+        if campos:
+            if sozinho and not any(t == "login" for t, _ in campos):  # "229211" e embaixo "Senha: abc"
+                pend.update(login=sozinho[0], **({"nome": sozinho[1]} if sozinho[1] else {}))
+                sozinho = None
+            soltar_sozinho()
+            for tipo, valor in campos:
+                if tipo == "login" and "login" in pend:
+                    nao_entendidas.append(f"{pend.pop('login')}  (login sem senha)")
+                    pend.pop("nome", None)
+                pend[tipo] = valor
+                if "login" in pend and "senha" in pend:
+                    guardar(pend.pop("login"), pend.pop("senha"))
+            continue
+        if tinha_rotulo:  # cabeçalho, ex.: "CPF;SENHA" ou "Nome | Telefone | CPF | Senha"
+            colunas = _colunas(linha) or colunas
+            continue
+        partes = _dividir(linha)
+        if colunas and len(partes) == colunas["n"] and re.search(r"\d", partes[colunas["login"]]):
+            # linha de planilha com cabeçalho: cada coisa na sua coluna
+            nome = partes[colunas["nome"]] if colunas["nome"] is not None else ""
+            login = partes[colunas["login"]]
+            if colunas["cpf"] and login.isdigit() and 8 <= len(login) < 11:
+                login = login.zfill(11)  # o Excel come o zero da frente de CPF guardado como número
+            guardar(_login(login), _sem_enfeite(partes[colunas["senha"]]), nome)
+            continue
+        if len(partes) == 1 and ("login" in pend or sozinho):  # login numa linha, a senha sozinha na de baixo
+            if "login" in pend:
+                guardar(pend.pop("login"), _sem_enfeite(partes[0]))
+            else:
+                guardar(sozinho[0], _sem_enfeite(partes[0]), sozinho[1])
+                sozinho = None
+            continue
+        cpfs = [k for k, p in enumerate(partes) if _RE_CPF.fullmatch(p) and not p.isdigit()]  # CPF com pontos primeiro
+        i = cpfs[0] if cpfs else next((k for k, p in enumerate(partes) if _parece_login(p)), None)
+        if i is None:
+            soltar_sozinho()
+            nao_entendidas.append(bruta.strip())
+            continue
+        antes, depois = partes[:i], partes[i + 1:]
+        senha = depois.pop(0) if depois else (antes.pop() if antes and not _parece_nome(antes[-1]) else "")
+        nome = " ".join(p for p in antes + depois if _parece_nome(p))
+        soltar_sozinho()
+        if senha:
+            guardar(_login(partes[i]), _sem_enfeite(senha), nome)
+        else:
+            sozinho = (_login(partes[i]), nome, bruta.strip())
+    soltar_sozinho()
+    if "login" in pend:
+        nao_entendidas.append(f"{pend['login']}  (login sem senha)")
+    return list(achados.values()), nao_entendidas
+
+
+def ler_credenciais(texto: str) -> list[dict]:
+    """[{login, password, nome?}] de um texto colado de qualquer jeito (ver analisar_credenciais)."""
+    return analisar_credenciais(texto)[0]
 
 
 # ==============================================================================
@@ -190,8 +360,9 @@ def salvar_checklist(path_cli: str, estado: dict) -> None:
 # GOOGLE DRIVE E DESLIGAMENTO
 # ==============================================================================
 
-def enviar_para_drive(path_local: str) -> None:
-    """Copia a pasta do cliente para o Drive e, se der certo, guarda a cópia local em <pasta destino>\\CONCLUIDOS."""
+def enviar_para_drive(path_local: str) -> Optional[str]:
+    """Copia a pasta do cliente para o Drive e, se der certo, guarda a cópia local em <pasta destino>\\CONCLUIDOS.
+    Devolve onde a cópia local ficou (CONCLUIDOS, ou a pasta original se não deu para mover); None se o Drive falhou."""
     nome = os.path.basename(path_local)
     destino = os.path.join(DRIVE_DIR, nome)
     try:
@@ -199,15 +370,17 @@ def enviar_para_drive(path_local: str) -> None:
         logging.info(f"Enviado para o Drive: {destino}")
     except OSError as e:
         logging.error(f"Erro ao enviar para o Drive ({path_local}): {e}. Arquivos mantidos no computador.")
-        return
+        return None
 
     concluidos = os.path.join(os.path.dirname(path_local), "CONCLUIDOS", nome)
     try:
         shutil.copytree(path_local, concluidos, dirs_exist_ok=True)  # junta com o que já estava lá (re-execução)
         shutil.rmtree(path_local)
         logging.info(f"Cópia guardada em: {concluidos}")
+        return concluidos
     except OSError as e:
         logging.error(f"Erro ao mover para CONCLUIDOS ({path_local}): {e}. Pasta mantida em {path_local}.")
+        return path_local
 
 
 def bytes_enviados() -> int:

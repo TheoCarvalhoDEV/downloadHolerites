@@ -4,357 +4,768 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Robô de Holerites</title>
+<meta name="description" content="Painel do robô que baixa holerites e retratos funcionais do portal SEPLAG MT, servidor por servidor.">
+<meta name="theme-color" content="#F6F6F3">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181B'/%3E%3Ctext x='16' y='22' font-family='Arial' font-weight='700' font-size='17' fill='white' text-anchor='middle'%3EH%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-  /* Mesmas cores da versão desktop (CustomTkinter) */
   :root {
-    --topo: #0b101b; --lateral: #0f172a; --cartao: #1e293b; --fundo: #020617; --kpi: #0f172a;
-    --terminal: #090d16; --terminal-topo: #0e1422; --log: #050811; --log-texto: #cbd5e1;
-    --texto: #e2e8f0; --suave: #64748b; --borda: #334155; --campo: #0f172a; --selecionado: #1f6aa5;
-    --acento: #10b981; --acento-hover: #059669; --perigo: #f43f5e; --perigo-fundo: #4c0519;
-    --ok: #34d399; --ok-fundo: #064e3b; --info: #60a5fa; --info-fundo: #172554; --alerta: #fbbf24;
-    color-scheme: dark;
-  }
-  :root[data-theme="light"] {
-    --topo: #ffffff; --lateral: #f8fafc; --cartao: #ffffff; --fundo: #f1f5f9; --kpi: #ffffff;
-    --terminal: #ffffff; --terminal-topo: #e5e7eb; --log: #f8fafc; --log-texto: #0f172a;
-    --texto: #0f172a; --suave: #64748b; --borda: #cbd5e1; --campo: #ffffff; --selecionado: #2563eb;
-    --perigo: #e11d48; --perigo-fundo: #ffe4e6; --ok: #059669; --ok-fundo: #e6fcf5;
-    --info: #2563eb; --info-fundo: #dbeafe; --alerta: #b45309;
-    color-scheme: light;
+    --fundo: #F6F6F3; --cartao: #FFFFFF; --cartao-2: #FAFAF8; --texto: #18181B; --suave: #5B5B57;
+    --borda: #E4E4DF; --borda-2: #EEEEEA; --controle: #8A8A85;
+    --azul: #2547D0; --azul-hover: #1C39AE; --azul-claro: #EEF5FE;
+    --perigo: #B42318; --perigo-hover: #912018; --perigo-fundo: #FDEAE7;
+    --alerta: #8A4600; --alerta-hover: #6E3800; --alerta-fundo: #FFF0D4; --alerta-borda: #E09A12;
+    --mono: 'Geist Mono', 'Cascadia Mono', Consolas, monospace;
+    /* taste-skill: uma escala de cantos (soft 8/12/20) e os tempos da camada de movimento */
+    --r-sm: 8px; --r-md: 12px; --r-lg: 20px;
+    --ease: cubic-bezier(.2, .8, .2, 1); --m-in: 150ms; --m-out: 120ms; --m-press: 90ms;
   }
   * { box-sizing: border-box; }
-  [hidden], #pendentes:empty { display: none !important; }
-  html, body { height: 100%; }
-  body { margin: 0; display: flex; flex-direction: column; background: var(--fundo); color: var(--texto);
-         font: 13px/1.4 "Segoe UI", system-ui, sans-serif; }
-  button { font-family: inherit; cursor: pointer; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  :focus-visible { outline: 2px solid var(--acento); outline-offset: 1px; }
-
-  .topo { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 18px;
-          background: var(--topo); border-bottom: 1px solid var(--borda); }
-  .marca-bot { background: var(--acento); color: #fff; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; }
-  .marca { font-size: 16px; font-weight: 700; }
-  .versao { font-size: 11px; font-weight: 700; color: var(--suave); }
-  .espaco { flex: 1; }
-  .selo { font-size: 11px; font-weight: 700; padding: 4px 12px; border-radius: 999px; }
-  .selo.ok { background: var(--ok-fundo); color: var(--ok); }
-  .selo.info { background: var(--info-fundo); color: var(--info); }
-  .selo.erro { background: var(--perigo-fundo); color: var(--perigo); }
-
-  .corpo { flex: 1; min-height: 0; display: grid; grid-template-columns: 400px 1fr; }
-  .lateral { background: var(--lateral); padding: 14px; display: flex; flex-direction: column; gap: 10px; overflow: auto; }
-  .painel { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
-  .cartao { background: var(--cartao); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
-  .cresce { flex: 1; min-height: 200px; }
-  h2 { margin: 0; font-size: 11px; font-weight: 700; color: var(--suave); }
-  .linha { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  html, body { margin: 0; background: var(--fundo); }
+  body { min-height: 100vh; color: var(--texto); font: 14px/20px 'Geist', 'Segoe UI', system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+  h1, h2 { text-wrap: balance; }
+  button, input, textarea { font: inherit; }
+  button { touch-action: manipulation; }
+  a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--azul); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  .mono { font-family: var(--mono); }
   .suave { color: var(--suave); }
+  svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 
-  input[type=text], textarea { width: 100%; background: var(--campo); color: var(--texto); border: 1px solid var(--borda);
-                               border-radius: 6px; padding: 7px 9px; font: inherit; }
-  textarea { flex: 1; resize: none; font: 12px/1.5 Consolas, "Cascadia Mono", monospace; }
-  .check { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; cursor: pointer; }
-  .check input { margin-top: 2px; accent-color: var(--acento); }
+  .pular { position: absolute; left: 16px; top: -200px; z-index: 30; padding: 12px 16px; border-radius: var(--r-sm); background: var(--texto);
+           color: #fff; font-weight: 600; text-decoration: none; }
+  .pular:focus { top: 12px; }
 
-  .segmentos { display: inline-flex; border: 1px solid var(--borda); border-radius: 6px; overflow: hidden; }
-  .segmentos button { background: transparent; color: var(--texto); border: 0; padding: 5px 11px; font-size: 11px; font-weight: 700; }
-  .segmentos button[aria-pressed="true"] { background: var(--selecionado); color: #fff; }
-
-  .btn-principal { height: 44px; border: 0; border-radius: 8px; background: var(--acento); color: #fff; font-size: 13px; font-weight: 700; }
-  .btn-principal:hover:not(:disabled) { background: var(--acento-hover); }
-  .btn-perigo { height: 34px; border: 1px solid var(--perigo); border-radius: 8px; background: transparent; color: var(--perigo);
-                font-size: 12px; font-weight: 700; }
-  .btn-perigo:hover:not(:disabled) { background: var(--perigo-fundo); }
-  .btn-pequeno { height: 24px; padding: 0 10px; border: 1px solid var(--borda); border-radius: 6px; background: transparent;
-                 color: var(--texto); font-size: 10px; font-weight: 700; }
-  .aviso { margin: 0; padding: 8px 10px; border-radius: 6px; background: var(--perigo-fundo); color: var(--perigo); font-size: 12px; }
-
-  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
-  .kpi { background: var(--kpi); border-radius: 10px; padding: 10px; text-align: center; }
-  .kpi span { display: block; font-size: 10px; font-weight: 700; color: var(--suave); }
-  .kpi strong { font-size: 24px; }
-  .verde { color: var(--ok); } .vermelho { color: var(--perigo); } .azul { color: var(--info); }
-  .barra { height: 8px; border-radius: 4px; background: var(--borda); overflow: hidden; }
-  #p-barra { height: 100%; width: 0; background: var(--acento); transition: width .3s; }
-
-  #pendentes { display: flex; flex-direction: column; gap: 8px; }
-  .pendente { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-              padding: 10px 12px; border-radius: 10px; border-left: 4px solid var(--alerta); background: var(--cartao); }
-  .pendente button { height: 32px; padding: 0 14px; border: 0; border-radius: 6px; background: var(--acento); color: #fff; font-weight: 700; }
-  #resultado ul { margin: 0; padding-left: 18px; }
-
-  .terminal { flex: 1; min-height: 260px; display: flex; flex-direction: column; gap: 6px; padding: 8px;
-              background: var(--terminal); border-radius: 10px; }
-  .terminal-topo { display: flex; align-items: center; justify-content: space-between; gap: 6px;
-                   padding: 6px 10px; background: var(--terminal-topo); border-radius: 6px; }
-  .terminal-topo b { font: 700 11px Consolas, monospace; color: var(--ok); }
-  #log { flex: 1; min-height: 0; overflow: auto; padding: 8px 10px; border-radius: 6px; background: var(--log); color: var(--log-texto);
-         font: 12px/1.5 Consolas, "Cascadia Mono", monospace; white-space: pre-wrap; word-break: break-word; }
-  .l-erro { color: var(--perigo); } .l-aviso { color: var(--alerta); }
-
-  @media (max-width: 860px) {
-    html, body { height: auto; }
-    .corpo { grid-template-columns: 1fr; }
-    #log { min-height: 320px; }
+  .b { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 44px; padding: 0 16px; border-radius: var(--r-sm);
+       border: 1px solid transparent; font-weight: 600; cursor: pointer; white-space: nowrap; background: transparent; color: var(--texto); }
+  /* Todo botão responde ao ponteiro: a cor muda, sobe 1px no hover e afunda 1px ao clicar (só cores sob movimento reduzido) */
+  .b, #filtros button, .opcoes button, #geral-botao {
+    transition: background-color var(--m-out) var(--ease), color var(--m-out) var(--ease), border-color var(--m-out) var(--ease),
+                transform var(--m-press) var(--ease);
   }
-  @media (max-width: 520px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  :is(.b, #filtros button, .opcoes button, #geral-botao):hover { transition-duration: var(--m-in), var(--m-in), var(--m-in), var(--m-press); }
+  @media (hover: hover) and (pointer: fine) {
+    :is(.b, #filtros button, .opcoes button):hover:not(:disabled) { transform: translateY(-1px); }
+  }
+  :is(.b, #filtros button, .opcoes button):active:not(:disabled) { transform: translateY(1px) scale(.985); }
+  .b:disabled { opacity: .45; cursor: not-allowed; }
+  .b-pri { background: var(--azul); color: #fff; } .b-pri:hover:not(:disabled) { background: var(--azul-hover); }
+  .b-sec { background: #fff; border-color: var(--controle); } .b-sec:hover:not(:disabled) { background: #F2F2EE; }
+  .b-ghost:hover:not(:disabled) { background: #F2F2EE; }
+  .b-dan { background: #fff; border-color: var(--perigo); color: var(--perigo); } .b-dan:hover:not(:disabled) { background: var(--perigo-fundo); }
+  .b-danfill { background: var(--perigo); color: #fff; } .b-danfill:hover { background: var(--perigo-hover); }
+  .b-warn { background: var(--alerta); color: #fff; } .b-warn:hover { background: var(--alerta-hover); }
+  .b-icone { width: 44px; padding: 0; }
+
+  .ponto { width: 8px; height: 8px; border-radius: 999px; flex: none; }
+  .chip { justify-self: start; display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+          font-size: 12px; line-height: 16px; font-weight: 600; white-space: nowrap; }
+  .chip .ponto { width: 7px; height: 7px; }
+  .rotulo { margin: 0 0 6px; font-size: 12px; line-height: 16px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--suave); }
+
+  /* Topo */
+  .topo { display: flex; align-items: center; gap: 12px 16px; flex-wrap: wrap; padding: 14px 28px; background: #fff; border-bottom: 1px solid var(--borda); }
+  .marca { display: flex; align-items: center; gap: 10px; }
+  .marca-h { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: var(--r-sm); background: var(--texto); color: #fff; font-weight: 700; }
+  .marca strong { display: block; font-size: 15px; }
+  .marca div span { display: block; font-size: 12px; line-height: 16px; color: var(--suave); }
+  #situacao { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+  .espaco { flex: 1 1 0; }
+  .acoes { display: flex; gap: 8px; flex-wrap: wrap; }
+
+  #aviso { display: flex; gap: 10px; align-items: flex-start; margin: 16px 28px 0; padding: 12px 16px; border-radius: var(--r-md);
+           background: var(--perigo-fundo); color: var(--perigo); font-weight: 600; }
+
+  /* Resumo */
+  .resumo { padding: 28px 28px 0; display: flex; flex-direction: column; gap: 16px; }
+  .resumo-topo { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .resumo h1 { margin: 0; font-size: 28px; line-height: 34px; font-weight: 700; letter-spacing: -.015em; }
+  .resumo p { margin: 6px 0 0; color: var(--suave); font-size: 15px; }
+  #pct { font-family: var(--mono); font-size: 36px; line-height: 40px; font-weight: 600; letter-spacing: -.02em; }
+  #segs { display: flex; gap: 3px; height: 14px; border-radius: 7px; overflow: hidden; background: var(--borda); }
+  #segs div { height: 100%; }
+  #filtros { display: flex; gap: 8px; flex-wrap: wrap; }
+  #filtros button { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 14px; border-radius: var(--r-sm);
+                    border: 1px solid var(--controle); background: #fff; color: var(--texto); font-weight: 600; cursor: pointer; }
+  #filtros button:hover { background: #F2F2EE; }
+  #filtros button[aria-pressed="true"] { background: var(--texto); border-color: var(--texto); color: #fff; }
+  #filtros .n { font-family: var(--mono); font-weight: 500; }
+
+  /* Ação necessária */
+  #banners { display: flex; flex-direction: column; gap: 12px; margin: 16px 28px 0; }
+  #banners:empty { display: none; }
+  .banner { display: flex; align-items: center; gap: 12px 16px; flex-wrap: wrap; padding: 14px 16px; background: var(--alerta-fundo);
+            color: var(--alerta); border: 1px solid var(--alerta-borda); border-radius: var(--r-md); }
+  .banner > svg { width: 22px; height: 22px; }
+  .banner div { flex: 1 1 360px; min-width: 0; }
+  .banner strong { display: block; font-size: 15px; }
+  .banner .b-sec { color: var(--alerta); border-color: var(--alerta); background: transparent; }
+
+  /* Tabela + detalhes */
+  .area { display: flex; flex-wrap: wrap; gap: 20px; padding: 20px 28px; align-items: flex-start; }
+  .tabela { flex: 999 1 640px; min-width: 0; background: #fff; border: 1px solid var(--borda); border-radius: var(--r-md); overflow: hidden; }
+  .tabela-rolagem { overflow-x: auto; }
+  .tabela-dentro { min-width: 860px; }
+  .grade { display: grid; grid-template-columns: minmax(220px, 2.2fr) 72px minmax(180px, 1.6fr) 140px minmax(170px, 1.1fr); gap: 16px; align-items: center; }
+  .cabeca { padding: 12px 20px; background: var(--cartao-2); color: var(--suave); font-size: 12px; line-height: 16px; font-weight: 600;
+            letter-spacing: .04em; text-transform: uppercase; }
+  .linha { padding: 10px 20px; border-top: 1px solid var(--borda-2); background: #fff; content-visibility: auto; contain-intrinsic-size: auto 64px; }
+  .linha.sel { background: var(--azul-claro); box-shadow: inset 3px 0 0 var(--azul); }
+  .nomebtn { display: block; width: 100%; min-width: 0; padding: 4px 0; margin: 0; border: 0; background: transparent; color: inherit;
+             text-align: left; cursor: pointer; border-radius: var(--r-sm); }
+  /* O nome é o link da linha: o sublinhado se desenha da esquerda para a direita */
+  .nm { display: inline-block; max-width: 100%; vertical-align: top; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        background: linear-gradient(currentColor, currentColor) right 0 bottom 0 / 0 1px no-repeat; transition: background-size var(--m-out) var(--ease); }
+  .nomebtn:is(:hover, :focus-visible) .nm { background-size: 100% 1px; background-position: left 0 bottom 0; transition-duration: var(--m-in); }
+  .nm.sem { color: var(--suave); font-weight: 500; }
+  .cpf { display: block; font-family: var(--mono); font-size: 12px; line-height: 16px; color: var(--suave); }
+  .prog-txt { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; line-height: 18px; }
+  .prog { height: 6px; margin-top: 6px; background: var(--borda-2); border-radius: 3px; overflow: hidden; }
+  .prog div { height: 100%; transform-origin: left; transition: transform .3s var(--ease); }
+  .etapas { display: flex; gap: 4px; }
+  .etapas span { flex: 1 1 0; height: 8px; border-radius: 4px; }
+  .vazio { padding: 48px 20px; text-align: center; color: var(--suave); border-top: 1px solid var(--borda-2); }
+  .vazio strong { display: block; color: var(--texto); font-size: 15px; }
+  .vazio .b { margin-top: 14px; }
+
+  #detalhe { flex: 1 1 340px; max-width: 440px; min-width: 0; background: #fff; border: 1px solid var(--borda); border-radius: var(--r-md);
+             padding: 20px; display: flex; flex-direction: column; gap: 18px; }
+  #detalhe h2 { margin: 0; font-size: 18px; line-height: 24px; }
+  .det-topo { display: flex; gap: 12px; align-items: flex-start; }
+  .det-topo > div { flex: 1 1 0; min-width: 0; }
+  .det-topo p { margin: 2px 0 0; font-family: var(--mono); font-size: 13px; color: var(--suave); }
+  .motivo { margin: 0; padding: 12px 14px; border-radius: var(--r-sm); background: var(--perigo-fundo); color: var(--perigo); }
+  .passos { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 14px; }
+  .passos li { display: flex; gap: 12px; align-items: flex-start; }
+  .passos .bola { flex: none; width: 20px; height: 20px; margin-top: 2px; border-radius: 999px; border: 2px solid; }
+  .passos strong { display: block; }
+  .passos span { color: var(--suave); font-size: 13px; }
+  .caminho { margin: 0; font-family: var(--mono); font-size: 12px; line-height: 18px; word-break: break-all; }
+  .registro { max-height: 220px; overflow: auto; padding: 10px 12px; background: var(--cartao-2); border: 1px solid var(--borda);
+              border-radius: var(--r-sm); font-family: var(--mono); font-size: 12px; line-height: 18px; display: flex; flex-direction: column; gap: 4px; }
+  .registro div { display: grid; grid-template-columns: 64px 1fr; gap: 8px; }
+  .registro div span:last-child { white-space: pre-wrap; word-break: break-word; }
+  .det-acoes { display: flex; gap: 8px; flex-wrap: wrap; }
+  #det-aviso { margin: 0; color: var(--perigo); font-weight: 600; }
+
+  /* Registro geral */
+  .geral { margin: 0 28px 28px; background: #fff; border: 1px solid var(--borda); border-radius: var(--r-md); overflow: hidden; }
+  #geral-botao { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; padding: 0 20px;
+                 border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; }
+  #geral-botao:hover { background: var(--cartao-2); }
+  #geral-botao span:first-child { display: flex; flex-direction: column; }
+  #geral-botao span:first-child span { color: var(--suave); font-size: 13px; }
+  #geral-rotulo { color: var(--azul); font-weight: 600; }
+  #geral-linhas { max-height: 280px; overflow: auto; padding: 12px 20px 16px; border-top: 1px solid var(--borda-2); font-family: var(--mono);
+                  font-size: 12px; line-height: 20px; }
+  #geral-linhas div { display: grid; grid-template-columns: 64px 56px 1fr; gap: 8px; }
+  #geral-linhas div span:last-child { white-space: pre-wrap; word-break: break-word; }
+
+  /* Janelas */
+  .veu { position: fixed; inset: 0; z-index: 20; background: rgba(24, 24, 27, .4); }
+  .veu-centro { display: grid; place-items: center; padding: 16px; }
+  .veu-lado { display: flex; justify-content: flex-end; }
+  .janela { width: min(560px, 100%); background: #fff; border-radius: var(--r-lg); padding: 24px; display: flex; flex-direction: column; gap: 14px; }
+  /* Janela e gaveta entram com um esmaecer e 6px de queda, uma vez, ao abrir */
+  @keyframes entrar { from { opacity: 0; transform: translateY(6px); } }
+  .veu:not([hidden]) :is(.janela, .gaveta) { animation: entrar 200ms var(--ease); }
+  .janela h2, .gaveta h2 { margin: 0; font-size: 20px; line-height: 26px; }
+  .janela p { margin: 0; color: var(--suave); }
+  .janela-acoes { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  .gaveta, .registro, #geral-linhas, .previa-bloco ul { overscroll-behavior: contain; }
+  .gaveta { width: min(440px, 100%); height: 100%; overflow: auto; background: #fff; padding: 24px; display: flex; flex-direction: column; gap: 22px; }
+  .gaveta-topo { display: flex; align-items: center; gap: 12px; }
+  .gaveta-topo h2 { flex: 1 1 0; }
+  .campo { display: flex; flex-direction: column; gap: 6px; }
+  .campo > label, .campo > .titulo { font-weight: 600; }
+  .dica { color: var(--suave); font-size: 13px; }
+  .entrada { height: 44px; padding: 0 12px; border: 1px solid var(--controle); border-radius: var(--r-sm); font-family: var(--mono); font-size: 13px;
+             color: var(--texto); background: #fff; transition: border-color var(--m-out) var(--ease), box-shadow var(--m-out) var(--ease); }
+  .entrada:hover { border-color: #5B5B57; }
+  .entrada:focus { outline: none; border-color: var(--azul); transition-duration: 0s;
+                   box-shadow: 0 0 0 1px var(--azul), 0 0 0 4px color-mix(in oklab, var(--azul) 20%, transparent); }
+  textarea.entrada { height: auto; padding: 10px 12px; line-height: 20px; resize: vertical; }
+  .opcoes { display: flex; gap: 6px; flex-wrap: wrap; }
+  .opcoes button { min-width: 52px; height: 44px; padding: 0 12px; border-radius: var(--r-sm); border: 1px solid var(--controle); background: #fff;
+                   color: var(--texto); font-weight: 600; cursor: pointer; }
+  .opcoes button:hover { background: #F2F2EE; }
+  .opcoes button[aria-checked="true"] { background: var(--azul); border-color: var(--azul); color: #fff; }
+  .marcar { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
+  .marcar input { width: 20px; height: 20px; margin: 0; accent-color: var(--azul); flex: none; }
+  .marcar strong { display: block; }
+  .erro-campo { margin: 0; color: var(--perigo); font-weight: 600; }
+  .janela.soltando { outline: 3px dashed var(--azul); outline-offset: -8px; }
+  .campo-topo { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  #previa { display: flex; flex-direction: column; gap: 8px; }
+  #previa:empty { display: none; }
+  .previa-bloco { padding: 10px 12px; border-radius: var(--r-sm); font-size: 13px; }
+  .previa-bloco.ok { background: #E0F2EA; color: #0B6A4F; }
+  .previa-bloco.aviso { background: var(--alerta-fundo); color: var(--alerta); }
+  .previa-bloco ul { margin: 6px 0 0; padding-left: 18px; max-height: 120px; overflow: auto; color: var(--texto); }
+  .previa-bloco li { margin: 1px 0; word-break: break-all; }
+
+  @media (max-width: 640px) {
+    .topo, .resumo, .area { padding-left: 16px; padding-right: 16px; }
+    #banners, #aviso { margin-left: 16px; margin-right: 16px; }
+    .geral { margin: 0 16px 16px; }
+    .resumo h1 { font-size: 22px; line-height: 28px; }
+    .acoes .b { padding: 0 12px; }
+  }
+  /* Movimento reduzido: as cores ainda mudam, nada se desloca */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-property: color, background-color, border-color, box-shadow, opacity !important; animation: none !important; }
+    :is(.b, #filtros button, .opcoes button):is(:hover, :active) { transform: none !important; }
+    .b-pri:active:not(:disabled) { background: var(--azul-hover); }
+  }
 </style>
 </head>
 <body>
+<a class="pular" href="#lista">Pular para a lista de servidores</a>
+
 <header class="topo">
-  <span class="marca-bot">BOT</span>
-  <span class="marca">SEPLAG MT</span>
-  <span class="versao">AUTOMAÇÃO WEB · v2 (lotes pela API)</span>
-  <span class="espaco"></span>
-  <span id="situacao" class="selo ok">● AGUARDANDO COMANDOS</span>
-  <button id="tema" class="btn-pequeno">Modo claro</button>
+  <div class="marca">
+    <span class="marca-h" aria-hidden="true">H</span>
+    <div><strong>Robô de Holerites</strong><span>SEPLAG MT · JVO Advocacia</span></div>
+  </div>
+  <div id="situacao" role="status"><span class="ponto"></span><span></span></div>
+  <div class="espaco"></div>
+  <div class="acoes">
+    <button type="button" class="b b-sec" data-acao="abrir-config"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 100-6 3 3 0 000 6z"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>Configurações</button>
+    <button type="button" class="b b-sec" data-acao="abrir-adicionar"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Adicionar servidores</button>
+    <button type="button" class="b b-pri" id="btn-iniciar" data-acao="iniciar"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>Iniciar lote</button>
+    <button type="button" class="b b-dan" id="btn-parar" data-acao="pedir-parar" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg><span>Parar lote</span></button>
+    <button type="button" class="b b-dan" id="btn-desligamento" data-acao="cancelar-desligamento" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>Cancelar desligamento</button>
+  </div>
 </header>
 
-<div class="corpo">
-  <aside class="lateral">
-    <section class="cartao">
-      <h2>CONFIGURAÇÕES DE EXECUÇÃO</h2>
-      <input id="pasta" type="text" spellcheck="false" aria-label="Pasta de destino">
-      <div class="linha">
-        <span>Navegadores em paralelo:</span>
-        <div class="segmentos" id="navegadores">
-          <button data-n="1" aria-pressed="false">1x</button><button data-n="2" aria-pressed="false">2x</button><button
-            data-n="3" aria-pressed="true">3x</button><button data-n="5" aria-pressed="false">5x</button><button
-            data-n="8" aria-pressed="false">8x</button>
-        </div>
-      </div>
-      <div class="linha">
-        <span>Holerites de uma vez:</span>
-        <div class="segmentos" id="por-vez" title="Quantos holerites o robô pede ao portal ao mesmo tempo (somando todos os navegadores)">
-          <button data-n="1" aria-pressed="false">1</button><button data-n="3" aria-pressed="false">3</button><button
-            data-n="5" aria-pressed="true">5</button><button data-n="10" aria-pressed="false">10</button>
-        </div>
-      </div>
-      <label class="check"><input type="checkbox" id="drive" checked>
-        Enviar para o Drive (e copiar para CONCLUIDOS) ao terminar cada cliente</label>
-    </section>
+<div id="aviso" role="alert" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17.5v.01"/></svg><span></span></div>
 
-    <section class="cartao cresce">
-      <h2>SERVIDORES NA FILA: <span id="qtd">0</span></h2>
-      <textarea id="creds" spellcheck="false" aria-label="Credenciais, uma por linha"
-        placeholder="Um por linha, no formato CPF;SENHA&#10;00011122233;senha123&#10;44455566677;senha456"></textarea>
-    </section>
+<section class="resumo" aria-label="Resumo do lote">
+  <div class="resumo-topo">
+    <div style="min-width:0"><h1 id="titulo">Carregando…</h1><p id="sub"></p></div>
+    <div id="pct">0%</div>
+  </div>
+  <div id="segs" role="img" aria-label=""></div>
+  <div id="filtros" role="toolbar" aria-label="Filtrar servidores por situação"></div>
+</section>
 
-    <p id="aviso" class="aviso" hidden></p>
-    <button id="iniciar" class="btn-principal">▶&nbsp; INICIAR DOWNLOADS</button>
-    <button id="parar" class="btn-perigo" disabled>■&nbsp; PARAR EXECUÇÃO</button>
-  </aside>
+<div id="banners"></div>
 
-  <main class="painel">
-    <div class="kpis">
-      <div class="kpi"><span>SERVIDORES</span><strong id="k-total">0</strong></div>
-      <div class="kpi"><span>CONCLUÍDOS</span><strong id="k-ok" class="verde">0</strong></div>
-      <div class="kpi"><span>FALHAS</span><strong id="k-falha" class="vermelho">0</strong></div>
-      <div class="kpi"><span>TAXA SUCESSO</span><strong id="k-taxa" class="azul">100%</strong></div>
+<div class="area">
+  <section class="tabela" id="lista" tabindex="-1" aria-label="Servidores do lote">
+    <div class="tabela-rolagem"><div class="tabela-dentro" role="table" aria-label="Servidores do lote">
+      <div class="grade cabeca" role="row"><span role="columnheader">Servidor</span><span role="columnheader">Vínculos</span><span role="columnheader">Progresso</span><span role="columnheader">Etapas</span><span role="columnheader">Situação</span></div>
+      <div id="linhas"></div>
+    </div></div>
+  </section>
+  <aside id="detalhe" aria-label="Detalhes do servidor" hidden></aside>
+</div>
+
+<section class="geral" aria-label="Registro geral do lote">
+  <button type="button" id="geral-botao" data-acao="alternar-registro" aria-expanded="false" aria-controls="geral-linhas">
+    <span><strong>Registro geral do lote</strong><span id="geral-resumo"></span></span>
+    <span id="geral-rotulo">Mostrar</span>
+  </button>
+  <div id="geral-linhas" role="log" tabindex="0" aria-label="Registro geral, mais recentes primeiro" hidden></div>
+</section>
+
+<!-- Configurações (gaveta) -->
+<div class="veu veu-lado" id="dlg-config" hidden>
+  <div class="gaveta" role="dialog" aria-modal="true" aria-labelledby="cfg-t">
+    <div class="gaveta-topo">
+      <h2 id="cfg-t">Configurações do lote</h2>
+      <button type="button" class="b b-ghost b-icone" aria-label="Fechar configurações" data-acao="fechar-config"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </div>
+    <p id="cfg-rodando" class="dica" hidden>O lote em andamento continua com as configurações com que começou; as mudanças valem para o próximo início.</p>
+    <div class="campo">
+      <label for="pasta">Pasta de destino</label>
+      <input id="pasta" name="pasta" class="entrada" type="text" spellcheck="false" autocomplete="off">
+      <span class="dica">O robô cria uma subpasta por dia e uma por servidor.</span>
+    </div>
+    <div class="campo">
+      <span class="titulo" id="nav-l">Navegadores em paralelo</span>
+      <div class="opcoes" role="radiogroup" aria-labelledby="nav-l" id="opc-navegadores" data-chave="navegadores" data-valores="1,2,3,5,8" data-sufixo="x"></div>
+      <span class="dica">Mais navegadores terminam antes, mas o portal pode bloquear acessos em excesso.</span>
+    </div>
+    <div class="campo">
+      <span class="titulo" id="pv-l">Holerites pedidos de uma vez</span>
+      <div class="opcoes" role="radiogroup" aria-labelledby="pv-l" id="opc-por-vez" data-chave="por_vez" data-valores="1,3,5,10,0" data-sufixo=""></div>
+      <span class="dica">Soma de todos os navegadores. Valores altos aceleram, mas sobrecarregam o portal.</span>
+    </div>
+    <label class="marcar"><input type="checkbox" id="drive">
+      <span><strong>Enviar ao Drive ao terminar cada servidor</strong><span class="dica">Também copia a pasta para CONCLUIDOS. Servidores com erro ficam no computador.</span></span></label>
+    <label class="marcar"><input type="checkbox" id="desligar">
+      <span><strong>Desligar o computador ao terminar</strong><span class="dica">Espera o Drive terminar de sincronizar antes de desligar. Dá para cancelar pelo botão no topo.</span></span></label>
+    <div style="flex:1 1 0"></div>
+    <button type="button" class="b b-pri" data-acao="fechar-config">Salvar configurações</button>
+  </div>
+</div>
 
-    <section class="cartao">
-      <div class="linha"><b id="p-titulo">Progresso Geral: 0%</b><span id="p-detalhe" class="suave">Aguardando início</span></div>
-      <div class="barra"><div id="p-barra"></div></div>
-    </section>
+<!-- Adicionar servidores -->
+<div class="veu veu-centro" id="dlg-adicionar" hidden>
+  <div class="janela" role="dialog" aria-modal="true" aria-labelledby="add-t">
+    <h2 id="add-t">Adicionar servidores</h2>
+    <p>Cole do jeito que chegou: a lista do escritório, a mensagem do WhatsApp, o e-mail ou as colunas do Excel. O robô acha
+      o login e a senha. As senhas ficam só neste computador e nunca aparecem na lista.</p>
+    <div class="campo-topo"><label for="creds" style="font-weight:600">Credenciais</label>
+      <button type="button" class="b b-sec" data-acao="escolher-arquivo"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h6l2 2h10v11H3z"/></svg>Escolher arquivo</button></div>
+    <input type="file" id="arquivo" accept=".txt,.csv,.xlsx,.xlsm,.xls" hidden>
+    <textarea id="creds" name="credenciais" class="entrada" rows="7" spellcheck="false" autocomplete="off" aria-describedby="creds-dica"
+      placeholder="[001] Fulano de Tal | Matrícula: 229211 | Senha: abc123&#10;CPF: 123.456.789-01  Senha: xyz&#10;229213;outra"></textarea>
+    <span id="creds-dica" class="dica">Também dá para arrastar o arquivo (.txt, .csv ou planilha .xlsx) para cá.</span>
+    <div id="previa" aria-live="polite"></div>
+    <p id="creds-erro" class="erro-campo" role="alert" hidden></p>
+    <div class="janela-acoes">
+      <button type="button" class="b b-sec" data-acao="fechar-adicionar">Fechar</button>
+      <button type="button" class="b b-pri" id="btn-confirmar-add" data-acao="confirmar-adicionar" disabled>Adicionar servidores</button>
+    </div>
+  </div>
+</div>
 
-    <div id="pendentes"></div>
-
-    <section id="resultado" class="cartao" hidden>
-      <h2>FICARAM NO COMPUTADOR POR ERRO (NÃO FORAM AO DRIVE)</h2>
-      <ul id="com-erro"></ul>
-      <span class="suave">O motivo está no console. Rode de novo esses clientes: o robô só baixa o que falta.</span>
-    </section>
-
-    <section class="terminal">
-      <div class="terminal-topo">
-        <b>● CONSOLE DE OPERAÇÕES EM TEMPO REAL</b>
-        <span><button id="limpar" class="btn-pequeno">Limpar</button> <button id="copiar" class="btn-pequeno">Copiar Logs</button></span>
-      </div>
-      <div id="log" role="log"></div>
-    </section>
-  </main>
+<!-- Parar -->
+<div class="veu veu-centro" id="dlg-parar" hidden>
+  <div class="janela" style="width:min(460px,100%)" role="alertdialog" aria-modal="true" aria-labelledby="stop-t" aria-describedby="stop-d">
+    <h2 id="stop-t">Parar o lote agora?</h2>
+    <p id="stop-d"></p>
+    <div class="janela-acoes">
+      <button type="button" class="b b-sec" data-acao="fechar-parar">Continuar baixando</button>
+      <button type="button" class="b b-danfill" data-acao="parar">Parar lote</button>
+    </div>
+  </div>
 </div>
 
 <script>
 const $ = id => document.getElementById(id);
-let fimLog = 0, navegadores = 3, porVez = 5, situacaoAtual = 'aguardando';
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const plural = (n, um, varios) => n + ' ' + (n === 1 ? um : varios);
 
-const SITUACOES = {
-  aguardando:    ['● AGUARDANDO COMANDOS', 'ok'],
-  executando:    ['● EXECUTANDO DOWNLOADS', 'info'],
-  interrompendo: ['■ INTERROMPENDO...', 'erro'],
-  interrompido:  ['■ INTERROMPIDO', 'erro'],
-  concluido:     ['✔ OPERAÇÃO CONCLUÍDA', 'ok'],
+let E = null;                 // último estado vindo do robô
+let fimLog = 0, linhas = [];  // registro: {t, nivel, msg, id}
+let filtro = 'todos', sel = null, registroAberto = false, cfg = null, semConexao = false, ultimoAvisoDet = '';
+
+// ---- Situações (cores e textos do design) ----
+const AND = { fg: '#1E3FB0', bg: '#E4EFFC', dot: '#2547D0', grupo: 'andamento' };
+const ERR = { fg: '#B42318', bg: '#FDEAE7', dot: '#D92D20', grupo: 'erro' };
+const M = {
+  fila: { label: 'Na fila', fg: '#52524E', bg: '#EEEEEA', dot: '#A1A19C', grupo: 'fila' },
+  login: { label: 'Entrando no portal', ...AND },
+  manual: { label: 'Ação necessária', fg: '#8A4600', bg: '#FFF0D4', dot: '#E09A12', grupo: 'manual' },
+  holerites: { label: 'Baixando holerites', ...AND },
+  retratos: { label: 'Baixando retratos', ...AND },
+  drive: { label: 'Enviando ao Drive', ...AND },
+  concluido: { label: 'Concluído', fg: '#0B6A4F', bg: '#E0F2EA', dot: '#13946E', grupo: 'concluido' },
+  erro_senha: { label: 'Senha recusada', ...ERR },
+  erro_parcial: { label: 'Ficou no computador', ...ERR },
+  erro: { label: 'Parou com erro', ...ERR },
+  interrompido: { label: 'Interrompido', fg: '#52524E', bg: '#EEEEEA', dot: '#52524E', grupo: 'fila' },
 };
+const COR = { feito: '#13946E', ativo: '#2547D0', aviso: '#E09A12', falha: '#D92D20', pendente: '#E4E4DF' };
+const BOLA = { feito: ['#13946E', '#13946E'], ativo: ['#2547D0', '#FFFFFF'], aviso: ['#E09A12', '#FFF0D4'], falha: ['#D92D20', '#D92D20'], pendente: ['#C9C9C4', '#FFFFFF'] };
+const ETAPAS = ['Login', 'Holerites', 'Retratos', 'Drive'];
+const NOMEST = { feito: 'concluído', ativo: 'em andamento', aviso: 'aguardando você', falha: 'com erro', pendente: 'pendente' };
+const FILTROS = [['todos', 'Todos', '#18181B'], ['andamento', 'Em andamento', '#2547D0'], ['manual', 'Ação necessária', '#E09A12'],
+                 ['erro', 'Com erro', '#D92D20'], ['concluido', 'Concluídos', '#13946E'], ['fila', 'Na fila', '#A1A19C']];
+const PODE_REPETIR = ['erro_senha', 'erro_parcial', 'erro', 'interrompido'];
 
-function selo(texto, tipo) {
-  $('situacao').textContent = texto;
-  $('situacao').className = 'selo ' + tipo;
+function etapas(s) {
+  const drive = E.config.drive;
+  const hOk = s.h_feitos >= s.h_total, rOk = s.r_feitos >= s.r_total;
+  return ({
+    fila: ['pendente', 'pendente', 'pendente', 'pendente'],
+    interrompido: [s.nome ? 'feito' : 'pendente', 'pendente', 'pendente', 'pendente'],
+    login: ['ativo', 'pendente', 'pendente', 'pendente'],
+    manual: ['aviso', 'pendente', 'pendente', 'pendente'],
+    holerites: ['feito', 'ativo', 'pendente', 'pendente'],
+    retratos: ['feito', 'feito', 'ativo', 'pendente'],
+    drive: ['feito', 'feito', 'feito', 'ativo'],
+    concluido: ['feito', 'feito', 'feito', drive ? 'feito' : 'pendente'],
+    erro_senha: ['falha', 'pendente', 'pendente', 'pendente'],
+    erro_parcial: hOk && rOk ? ['feito', 'feito', 'feito', 'falha'] : ['feito', hOk ? 'feito' : 'falha', rOk ? 'feito' : 'falha', 'pendente'],
+    erro: s.nome ? ['feito', 'falha', 'pendente', 'pendente'] : ['falha', 'pendente', 'pendente', 'pendente'],
+  })[s.status];
 }
 
-function aviso(texto) {
-  $('aviso').textContent = texto;
-  $('aviso').hidden = !texto;
+function progresso(s) {
+  const h = s.h_total ? Math.round(100 * s.h_feitos / s.h_total) : 0;
+  switch (s.status) {
+    case 'fila': return ['Aguardando navegador', 0];
+    case 'login': return ['Entrando no portal…', 4];
+    case 'manual': return ['Parado no menu Holerite', 4];
+    case 'erro_senha': return ['Sem acesso ao portal', 0];
+    case 'holerites': return [s.h_total ? `${s.h_feitos} de ${s.h_total} holerites` : 'Lendo a lista de holerites…', h];
+    case 'interrompido': case 'erro_parcial': case 'erro': return [`${s.h_feitos} de ${s.h_total} holerites`, h];
+    default: return [plural(s.h_total, 'holerite', 'holerites'), 100];
+  }
 }
 
-// Mesma regra de core.ler_credenciais: CPF;SENHA, CPF,SENHA ou CPF<TAB>SENHA; ignora vazias e com #
-function contarCredenciais() {
-  return $('creds').value.split('\n').filter(l => {
-    l = l.trim();
-    if (!l || l.startsWith('#')) return false;
-    const p = l.split(/[;,\t]/).map(s => s.trim());
-    return p.length >= 2 && p[0] && p[1];
-  }).length;
+const contar = servidores => {
+  const c = { todos: servidores.length, andamento: 0, manual: 0, erro: 0, concluido: 0, fila: 0 };
+  for (const s of servidores) c[M[s.status].grupo]++;
+  return c;
+};
+const doFiltro = s => filtro === 'todos' || M[s.status].grupo === filtro;
+const nomeDe = s => s.nome || s.cpf;
+
+// ---- Topo e resumo ----
+function situacaoTopo(c) {
+  switch (semConexao ? 'sem-conexao' : E.situacao) {
+    case 'sem-conexao': return ['#FDEAE7', '#B42318', '#D92D20', 'Sem conexão com o robô'];
+    case 'executando': return ['#E4EFFC', '#1E3FB0', '#2547D0', `Em andamento · ${plural(E.config.navegadores, 'navegador', 'navegadores')} · desde ${E.inicio}`];
+    case 'interrompendo': return ['#EEEEEA', '#52524E', '#52524E', 'Parando… fechando os navegadores'];
+    case 'interrompido': return ['#EEEEEA', '#52524E', '#52524E', 'Lote interrompido'];
+    case 'concluido': return ['#E0F2EA', '#0B6A4F', '#13946E', 'Lote concluído'];
+    case 'desligando': return E.desligamento === 'agendado' ? ['#FDEAE7', '#B42318', '#D92D20', 'O computador desliga em 1 minuto']
+                                                             : ['#FFF0D4', '#8A4600', '#E09A12', 'Esperando o Drive terminar para desligar'];
+    default: return ['#EEEEEA', '#52524E', '#A1A19C', c.fila ? 'Pronto para iniciar' : 'Aguardando servidores'];
+  }
 }
 
+function subtitulo(c) {
+  if (!c.todos) return 'Clique em Adicionar servidores e cole a lista do jeito que chegou.';
+  switch (E.situacao) {
+    case 'executando': case 'interrompendo':
+      return `${c.andamento} em andamento · ${c.manual} aguardando você · ${c.erro} com erro · ${c.fila} na fila`;
+    case 'interrompido': return E.motivo || 'Parado por você. Ao iniciar de novo, o robô continua de onde parou.';
+    case 'concluido': case 'desligando':
+      return c.erro ? `${plural(c.erro, 'servidor com erro ficou', 'servidores com erro ficaram')} no computador. Abra cada um para ver o motivo e tentar de novo.`
+                    : (c.fila ? `${plural(c.fila, 'servidor está na fila', 'servidores estão na fila')}. Inicie o lote para baixar.` : 'Todos os holerites foram verificados e salvos.');
+    default: return `${plural(c.fila, 'servidor na fila', 'servidores na fila')}. Confira as configurações e inicie o lote.`;
+  }
+}
+
+function renderTopo(c) {
+  const [bg, fg, dot, texto] = situacaoTopo(c);
+  const pill = $('situacao');
+  pill.style.background = bg; pill.style.color = fg;
+  pill.firstElementChild.style.background = dot; pill.lastElementChild.textContent = texto;
+  const st = E.situacao, ativo = st === 'executando' || st === 'interrompendo';
+  $('btn-iniciar').hidden = ativo || st === 'desligando';
+  $('btn-iniciar').disabled = !c.fila || semConexao;
+  $('btn-parar').hidden = !ativo;
+  $('btn-parar').disabled = st === 'interrompendo';
+  $('btn-parar').lastElementChild.textContent = st === 'interrompendo' ? 'Parando…' : 'Parar lote';
+  $('btn-desligamento').hidden = st !== 'desligando';
+}
+
+function renderResumo(c) {
+  const finalizados = c.concluido + c.erro, total = c.todos || 1;
+  $('titulo').textContent = c.todos ? `${finalizados} de ${plural(c.todos, 'servidor finalizado', 'servidores finalizados')}` : 'Nenhum servidor na lista';
+  $('sub').textContent = subtitulo(c);
+  $('pct').textContent = (c.todos ? Math.round(100 * finalizados / total) : 0) + '%';
+  const segs = [[c.concluido, '#13946E'], [c.erro, '#D92D20'], [c.manual, '#E09A12'], [c.andamento, '#2547D0']].filter(x => x[0] > 0);
+  $('segs').innerHTML = segs.map(([n, cor]) => `<div style="width:${(100 * n / total).toFixed(2)}%;background:${cor}"></div>`).join('');
+  $('segs').setAttribute('aria-label', `${c.concluido} concluídos, ${c.erro} com erro, ${c.manual} aguardando ação, ${c.andamento} em andamento, ${c.fila} na fila`);
+  trocar($('filtros'), FILTROS.map(([k, label, dot]) =>
+    `<button type="button" aria-pressed="${filtro === k}" data-acao="filtro" data-id="${k}"><span class="ponto" style="background:${dot}" aria-hidden="true"></span><span>${label}</span><span class="n">${c[k]}</span></button>`).join(''));
+}
+
+function renderBanners() {
+  const html = E.servidores.filter(s => s.status === 'manual' && E.pendentes.includes(s.id)).map(s => `
+    <div class="banner" role="alert">
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17.5v.01"/></svg>
+      <div><strong>${esc(nomeDe(s))} precisa de você</strong><span>No Chrome desse login, clique em [Holerite]. Quando a tela carregar, confirme aqui para o robô continuar.</span></div>
+      <button type="button" class="b b-sec" data-acao="sel" data-id="${s.id}">Ver detalhes</button>
+      <button type="button" class="b b-warn" data-acao="manual" data-id="${s.id}"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>Já cliquei</button>
+    </div>`).join('');
+  trocar($('banners'), html);
+}
+
+// ---- Tabela ----
+function linhaHTML(s) {
+  const m = M[s.status], [txt, pct] = progresso(s), es = etapas(s);
+  const ret = s.status === 'fila' || s.status === 'erro_senha' || !s.r_total ? '' : `retratos ${s.r_feitos}/${s.r_total}`;
+  return `<div class="grade linha${sel === s.id ? ' sel' : ''}" role="row">
+    <div role="cell" style="min-width:0"><button type="button" class="nomebtn" data-acao="sel" data-id="${s.id}" aria-label="Ver detalhes de ${esc(nomeDe(s))}">
+      <span class="nm${s.nome ? '' : ' sem'}">${esc(s.nome || 'Nome aparece após o login')}</span><span class="cpf">${esc(s.cpf)}</span>
+    </button></div>
+    <span class="mono" role="cell">${s.vinculos || '—'}</span>
+    <div role="cell" style="min-width:0">
+      <div class="prog-txt"><span>${esc(txt)}</span><span class="mono suave">${ret}</span></div>
+      <div class="prog"><div style="transform:scaleX(${pct / 100});background:${m.dot}"></div></div>
+    </div>
+    <div role="cell"><div class="etapas" role="img" aria-label="Etapas: ${es.map((e, i) => ETAPAS[i] + ' ' + NOMEST[e]).join(', ')}">
+      ${es.map((e, i) => `<span title="${ETAPAS[i]}: ${NOMEST[e]}" style="background:${COR[e]}"></span>`).join('')}
+    </div></div>
+    <span class="chip" role="cell" style="background:${m.bg};color:${m.fg}"><span class="ponto" style="background:${m.dot}" aria-hidden="true"></span>${m.label}</span>
+  </div>`;
+}
+
+function renderTabela() {
+  const visiveis = E.servidores.filter(doFiltro);
+  let html;
+  if (!E.servidores.length) html = `<div class="vazio" role="row"><div role="cell"><strong>Nenhum servidor ainda</strong><span>Cole a lista do jeito que chegou: o robô acha o login e a senha.</span><br>
+    <button type="button" class="b b-sec" data-acao="abrir-adicionar"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Adicionar servidores</button></div></div>`;
+  else if (!visiveis.length) html = '<div class="vazio" role="row"><div role="cell"><strong>Nenhum servidor nesta situação</strong><span>Escolha outro filtro acima ou volte para Todos.</span></div></div>';
+  else html = visiveis.map(linhaHTML).join('');
+  trocar($('linhas'), html);
+}
+
+// ---- Detalhes ----
+function textoPasso(s, i, e) {
+  const pv = E.config.por_vez;
+  const T = [
+    { feito: 'Login feito', ativo: 'Entrando no portal (até 3 tentativas)', aviso: 'Aguardando você clicar em [Holerite] no Chrome', falha: s.status === 'erro_senha' ? 'Senha recusada pelo portal' : 'O robô parou nesta etapa', pendente: 'Aguardando um navegador livre' },
+    { feito: `${plural(s.h_total, 'holerite salvo', 'holerites salvos')} em ${plural(s.vinculos, 'vínculo', 'vínculos')}`,
+      ativo: s.h_total ? `${s.h_feitos} de ${s.h_total} salvos, ${pv ? pv + ' de cada vez' : 'todos de uma vez'}` : 'Lendo a lista de holerites',
+      falha: `${s.h_feitos} de ${s.h_total} salvos, ${s.h_total - s.h_feitos} com erro`, pendente: 'Aguardando login' },
+    { feito: plural(s.r_total, 'retrato funcional salvo', 'retratos funcionais salvos'), ativo: `${s.r_feitos} de ${s.r_total} salvos`,
+      falha: `${s.r_feitos} de ${s.r_total} salvos`, pendente: 'Aguardando os holerites' },
+    { feito: 'Enviado e copiado para CONCLUIDOS', ativo: 'Enviando a pasta…', falha: 'Não foi possível enviar ao Drive',
+      pendente: s.status === 'erro_parcial' ? 'Não enviado por causa do erro' : (E.config.drive ? 'Aguardando as etapas anteriores' : 'Envio ao Drive desativado') },
+  ];
+  return T[i][e] || NOMEST[e];
+}
+
+function renderDetalhe() {
+  const s = E.servidores.find(x => x.id === sel);
+  const painel = $('detalhe');
+  if (!s) { painel.hidden = true; painel.innerHTML = ''; delete painel.dataset.html; return; }
+  const m = M[s.status], es = etapas(s);
+  const reg = linhas.filter(l => l.id === s.id).slice(-200).reverse();
+  const pendente = s.status === 'manual' && E.pendentes.includes(s.id);
+  const html = `
+    <div class="det-topo">
+      <div><h2>${esc(s.nome || 'Nome aparece após o login')}</h2><p>${esc(s.cpf)} · ${plural(s.vinculos, 'vínculo', 'vínculos')}</p></div>
+      <button type="button" class="b b-ghost b-icone" aria-label="Fechar detalhes" data-acao="fechar-detalhe"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <span class="chip" style="align-self:flex-start;background:${m.bg};color:${m.fg}"><span class="ponto" style="background:${m.dot}" aria-hidden="true"></span>${m.label}</span>
+    ${s.motivo ? `<p class="motivo">${esc(s.motivo)}</p>` : ''}
+    <ol class="passos">${es.map((e, i) => `<li><span class="bola" aria-hidden="true" style="border-color:${BOLA[e][0]};background:${BOLA[e][1]}"></span>
+      <div><strong>${ETAPAS[i]}</strong><span>${esc(textoPasso(s, i, e))}</span></div></li>`).join('')}</ol>
+    <div><h3 class="rotulo">Pasta</h3><p class="caminho">${esc(s.pasta || 'Definida depois do login')}</p></div>
+    <div><h3 class="rotulo">Registro deste servidor</h3>
+      <div class="registro" tabindex="0" aria-label="Registro deste servidor, mais recentes primeiro">${reg.length ? reg.map(l =>
+        `<div style="color:${l.nivel === 'erro' ? '#B42318' : l.nivel === 'aviso' ? '#8A4600' : '#18181B'}"><span class="suave">${l.t}</span><span>${esc(l.msg)}</span></div>`).join('')
+        : '<span class="suave">Nada registrado ainda: o servidor está na fila.</span>'}</div></div>
+    ${ultimoAvisoDet ? `<p id="det-aviso" role="alert">${esc(ultimoAvisoDet)}</p>` : ''}
+    <div class="det-acoes">
+      ${PODE_REPETIR.includes(s.status) ? `<button type="button" class="b b-pri" data-acao="repetir" data-id="${s.id}"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0114-5.3L20 9M20 4v5h-5M20 12a8 8 0 01-14 5.3L4 15M4 20v-5h5"/></svg>Tentar de novo</button>` : ''}
+      ${pendente ? `<button type="button" class="b b-warn" data-acao="manual" data-id="${s.id}"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>Já cliquei</button>` : ''}
+      <button type="button" class="b b-sec" data-acao="abrir-pasta" data-id="${s.id}"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h6l2 2h10v11H3z"/></svg>Abrir pasta</button>
+    </div>`;
+  painel.hidden = false;
+  trocar(painel, html);
+}
+
+// ---- Registro geral ----
+const TAG = { info: ['INFO', '#5B5B57'], aviso: ['AVISO', '#8A4600'], erro: ['ERRO', '#B42318'] };
+function renderRegistro() {
+  const avisos = linhas.filter(l => l.nivel === 'aviso').length, erros = linhas.filter(l => l.nivel === 'erro').length;
+  $('geral-resumo').textContent = `${plural(linhas.length, 'linha', 'linhas')} · ${plural(avisos, 'aviso', 'avisos')} · ${plural(erros, 'erro', 'erros')} · mais recentes primeiro`;
+  $('geral-rotulo').textContent = registroAberto ? 'Recolher' : 'Mostrar';
+  $('geral-botao').setAttribute('aria-expanded', registroAberto);
+  $('geral-linhas').hidden = !registroAberto;
+  if (!registroAberto) return;
+  const porId = Object.fromEntries(E.servidores.map(s => [s.id, nomeDe(s)]));
+  trocar($('geral-linhas'), linhas.slice(-300).reverse().map(l => `<div><span class="suave">${l.t}</span>
+    <span style="font-weight:600;color:${TAG[l.nivel][1]}">${TAG[l.nivel][0]}</span><span>${esc((l.id && porId[l.id] ? porId[l.id] + ': ' : '') + l.msg)}</span></div>`).join(''));
+}
+
+// Troca o HTML só se mudou e devolve o foco ao mesmo botão (a página atualiza a cada segundo)
+function trocar(el, html) {
+  if (el.dataset.html === html) return;
+  const ativo = document.activeElement, chave = ativo && el.contains(ativo) && ativo.dataset.acao ? [ativo.dataset.acao, ativo.dataset.id] : null;
+  el.innerHTML = html; el.dataset.html = html;
+  if (chave) el.querySelector(`[data-acao="${chave[0]}"]${chave[1] ? `[data-id="${chave[1]}"]` : ''}`)?.focus();
+}
+
+function render() {
+  if (!E) return;
+  const c = contar(E.servidores);
+  renderTopo(c); renderResumo(c); renderBanners(); renderTabela(); renderDetalhe(); renderRegistro();
+  $('cfg-rodando').hidden = !(E.situacao === 'executando' || E.situacao === 'interrompendo');
+}
+
+// ---- Robô (servidor local) ----
+const NIVEIS = { ERROR: 'erro', CRITICAL: 'erro', WARNING: 'aviso' };
+function receberLog(novas) {
+  for (const [nivel, texto, id] of novas) {
+    const m = /^\[(\d\d:\d\d:\d\d)\] ([\s\S]*)$/.exec(texto);
+    linhas.push({ t: m ? m[1] : '', msg: m ? m[2] : texto, nivel: NIVEIS[nivel] || 'info', id });
+  }
+  if (linhas.length > 5000) linhas.splice(0, linhas.length - 5000);
+}
+
+const SEM_ROBO = 'Sem conexão com o robô. Confira se o python web.py ainda está rodando no terminal.';
 async function post(url, dados) {
   try {
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                                 body: JSON.stringify(dados || {}) });
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dados || {}) });
     return (await r.json()).erro;
   } catch {
-    return 'Sem conexão com o robô. O web.py ainda está rodando?';
+    return SEM_ROBO;
   }
 }
 
-function detalhe(e) {
-  switch (e.situacao) {
-    case 'aguardando': return 'Aguardando início';
-    case 'interrompido': return e.motivo || 'Execução parada pelo usuário.';
-    case 'concluido': return e.com_erro.length ? `${e.com_erro.length} cliente(s) com erro ficaram no computador.`
-                                               : 'Todos os holerites foram verificados e salvos.';
-    default: return `${e.concluidos} de ${e.total} servidores finalizados`;
-  }
-}
+function aviso(texto) { $('aviso').lastElementChild.textContent = texto || ''; $('aviso').hidden = !texto; }
 
-function mostrarPendentes(logins) {
-  const caixa = $('pendentes');
-  if (caixa.dataset.chave === logins.join(',')) return;  // só redesenha quando muda
-  caixa.dataset.chave = logins.join(',');
-  caixa.replaceChildren(...logins.map(login => {
-    const div = document.createElement('div');
-    div.className = 'pendente';
-    const texto = document.createElement('span');
-    texto.textContent = `Ação necessária — navegador do login ${login}: no Chrome, clique em [Holerite]. ` +
-                        'Quando a tela carregar, clique em "Já cliquei".';
-    const botao = document.createElement('button');
-    botao.textContent = 'Já cliquei';
-    botao.onclick = () => { botao.disabled = true; post('/api/manual', { login }); };
-    div.append(texto, botao);
-    return div;
-  }));
-}
-
-function mostrarLog(linhas) {
-  if (!linhas.length) return;
-  const caixa = $('log');
-  const noFim = caixa.scrollHeight - caixa.scrollTop - caixa.clientHeight < 40;
-  for (const [nivel, linha] of linhas) {
-    const div = document.createElement('div');
-    div.textContent = linha;
-    if (nivel === 'ERROR' || nivel === 'CRITICAL') div.className = 'l-erro';
-    else if (nivel === 'WARNING') div.className = 'l-aviso';
-    caixa.append(div);
-  }
-  while (caixa.childElementCount > 5000) caixa.firstChild.remove();
-  if (noFim) caixa.scrollTop = caixa.scrollHeight;
-}
-
-function mostrar(e) {
-  situacaoAtual = e.situacao;
-  if (!$('pasta').value) $('pasta').value = e.pasta_padrao;
-  selo(...SITUACOES[e.situacao]);
-  $('iniciar').disabled = e.situacao === 'executando' || e.situacao === 'interrompendo';
-  $('parar').disabled = e.situacao !== 'executando';
-
-  const sucessos = Math.max(0, e.concluidos - e.falhas);
-  const avaliados = sucessos + e.falhas;
-  $('k-total').textContent = e.situacao === 'aguardando' ? contarCredenciais() : e.total;
-  $('k-ok').textContent = sucessos;
-  $('k-falha').textContent = e.falhas;
-  $('k-taxa').textContent = (avaliados ? Math.round(100 * sucessos / avaliados) : 100) + '%';
-
-  const pct = e.total ? Math.floor(100 * e.concluidos / e.total) : 0;
-  $('p-titulo').textContent = `Progresso Geral: ${pct}%`;
-  $('p-barra').style.width = pct + '%';
-  $('p-detalhe').textContent = detalhe(e);
-
-  mostrarPendentes(e.pendentes);
-  $('resultado').hidden = !(e.situacao === 'concluido' && e.com_erro.length);
-  $('com-erro').replaceChildren(...e.com_erro.map(nome => Object.assign(document.createElement('li'), { textContent: nome })));
-
-  mostrarLog(e.log);
-  fimLog = e.log_fim;
-}
-
-let semConexao = false;
 async function atualizar() {
   try {
-    mostrar(await (await fetch('/api/estado?log=' + fimLog)).json());
+    const e = await (await fetch('/api/estado?log=' + fimLog)).json();
+    receberLog(e.log); fimLog = e.log_fim;
+    if (!cfg) { cfg = { ...e.config }; montarConfig(); }
+    E = e;
     if (semConexao) aviso('');
     semConexao = false;
   } catch {
-    selo('● SEM CONEXÃO COM O ROBÔ', 'erro');
     semConexao = true;
     aviso(location.protocol === 'file:'
       ? 'Esta página não funciona aberta direto do arquivo. No terminal, dentro da pasta robo_holerites, rode: python web.py (ele abre a página certa sozinho).'
       : 'O robô não está rodando. No terminal, dentro da pasta robo_holerites, rode: python web.py. Esta página reconecta sozinha.');
+    if (!E) E = { situacao: 'aguardando', servidores: [], pendentes: [], config: { drive: true, navegadores: 3, por_vez: 5 }, inicio: '', desligamento: '' };
   }
+  render();
   setTimeout(atualizar, 1000);
 }
 
-$('creds').oninput = () => {
-  $('qtd').textContent = contarCredenciais();
-  if (situacaoAtual === 'aguardando') $('k-total').textContent = contarCredenciais();
-};
-
-function segmentos(id, escolher) {
-  const botoes = document.querySelectorAll(`#${id} button`);
-  for (const botao of botoes) botao.onclick = () => {
-    escolher(Number(botao.dataset.n));
-    for (const b of botoes) b.setAttribute('aria-pressed', b === botao);
-  };
-}
-segmentos('navegadores', n => { navegadores = n; });
-segmentos('por-vez', n => { porVez = n; });
-
-$('iniciar').onclick = async () => {
-  aviso('');
-  const erro = await post('/api/iniciar', {
-    credenciais: $('creds').value, pasta: $('pasta').value, navegadores, por_vez: porVez, drive: $('drive').checked,
-  });
-  if (erro) return aviso(erro);
-  $('log').replaceChildren();  // como na versão desktop: console limpo a cada execução
-};
-
-$('parar').onclick = () => {
-  if (confirm('Deseja parar todos os downloads em andamento?')) post('/api/parar');
-};
-
-$('limpar').onclick = () => $('log').replaceChildren();
-
-$('copiar').onclick = async () => {
-  try {
-    await navigator.clipboard.writeText($('log').innerText);
-    $('copiar').textContent = 'Copiado!';
-  } catch {
-    $('copiar').textContent = 'Não copiou';
+// ---- Configurações ----
+function montarConfig() {
+  $('pasta').value = cfg.pasta; $('drive').checked = cfg.drive; $('desligar').checked = false; cfg.desligar = false;
+  for (const grupo of document.querySelectorAll('.opcoes')) {
+    const chave = grupo.dataset.chave, sufixo = grupo.dataset.sufixo;
+    grupo.innerHTML = grupo.dataset.valores.split(',').map(v =>
+      `<button type="button" role="radio" data-valor="${v}">${v === '0' ? 'Todos' : v + sufixo}</button>`).join('');  // 0 = todos os disponíveis
+    const marcar = valor => grupo.querySelectorAll('button').forEach(b => {
+      const on = Number(b.dataset.valor) === valor; b.setAttribute('aria-checked', on); b.tabIndex = on ? 0 : -1;
+    });
+    marcar(cfg[chave]);
+    const botoes = [...grupo.querySelectorAll('button')];
+    botoes.forEach((b, i) => {
+      b.onclick = () => { cfg[chave] = Number(b.dataset.valor); marcar(cfg[chave]); };
+      b.onkeydown = ev => {  // setas trocam a opção, como num grupo de rádio
+        const d = ['ArrowRight', 'ArrowDown'].includes(ev.key) ? 1 : ['ArrowLeft', 'ArrowUp'].includes(ev.key) ? -1 : 0;
+        if (!d) return;
+        ev.preventDefault(); const alvo = botoes[(i + d + botoes.length) % botoes.length]; alvo.click(); alvo.focus();
+      };
+    });
   }
-  setTimeout(() => { $('copiar').textContent = 'Copiar Logs'; }, 1500);
+}
+$('pasta').oninput = () => { cfg.pasta = $('pasta').value; };
+$('drive').onchange = () => { cfg.drive = $('drive').checked; };
+$('desligar').onchange = () => { cfg.desligar = $('desligar').checked; };
+
+// ---- Adicionar servidores: o robô lê o texto (core.analisar_credenciais) e a janela mostra o que ele entendeu ----
+let pedidoPrevia = 0, esperaPrevia = null;
+async function atualizarPrevia() {
+  const texto = $('creds').value, meu = ++pedidoPrevia;
+  $('creds-erro').hidden = true;
+  if (!texto.trim()) { mostrarPrevia({ itens: [], nao_entendidas: [] }); return; }
+  try {
+    const r = await fetch('/api/previa', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                           body: JSON.stringify({ credenciais: texto }) });
+    const p = await r.json();
+    if (meu === pedidoPrevia) mostrarPrevia(p);  // só a resposta do texto mais recente
+  } catch { $('creds-erro').hidden = false; $('creds-erro').textContent = SEM_ROBO; }
+}
+function mostrarPrevia({ itens, nao_entendidas }) {
+  const repetidos = itens.filter(i => !i.novo).length;
+  $('previa').innerHTML = (itens.length ? `
+    <div class="previa-bloco ok"><strong>${plural(itens.length, 'servidor reconhecido', 'servidores reconhecidos')}</strong>${
+      repetidos ? `<span class="suave"> · ${plural(repetidos, 'já estava', 'já estavam')} na lista (a senha é atualizada)</span>` : ''}
+      <ul>${itens.map(i => `<li><span class="mono">${esc(i.cpf)}</span>${i.nome ? ` · ${esc(i.nome)}` : ''}</li>`).join('')}</ul></div>` : '')
+    + (nao_entendidas.length ? `
+    <div class="previa-bloco aviso"><strong>${plural(nao_entendidas.length, 'linha não entendida', 'linhas não entendidas')}</strong>
+      <span class="suave"> · ficam de fora; se for um servidor, ajuste a linha</span>
+      <ul>${nao_entendidas.map(l => `<li class="mono">${esc(l)}</li>`).join('')}</ul></div>` : '');
+  $('btn-confirmar-add').disabled = !itens.length;
+  $('btn-confirmar-add').textContent = itens.length ? `Adicionar ${plural(itens.length, 'servidor', 'servidores')}` : 'Adicionar servidores';
+}
+$('creds').oninput = () => {
+  $('btn-confirmar-add').disabled = !$('creds').value.trim();  // clicar antes da prévia chegar também vale
+  clearTimeout(esperaPrevia); esperaPrevia = setTimeout(atualizarPrevia, 250);
 };
 
-function aplicarTema(tema) {
-  document.documentElement.dataset.theme = tema;
-  $('tema').textContent = tema === 'light' ? 'Modo escuro' : 'Modo claro';
+// Arquivo arrastado ou escolhido: .txt/.csv o navegador lê; planilha o robô abre e devolve como texto
+async function lerArquivos(arquivos) {
+  for (const arq of arquivos) {
+    let texto;
+    if (/\.(xlsx|xlsm|xls)$/i.test(arq.name)) {
+      const bytes = new Uint8Array(await arq.arrayBuffer());
+      let bin = ''; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      const r = await fetch('/api/planilha', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                               body: JSON.stringify({ nome: arq.name, base64: btoa(bin) }) }).then(x => x.json()).catch(() => ({ erro: SEM_ROBO }));
+      if (r.erro) { $('creds-erro').hidden = false; $('creds-erro').textContent = `${arq.name}: ${r.erro}`; continue; }
+      texto = r.texto;
+    } else {
+      texto = await arq.text();
+    }
+    $('creds').value = ($('creds').value.trim() ? $('creds').value.trimEnd() + '\n' : '') + texto;
+  }
+  atualizarPrevia();
 }
-$('tema').onclick = () => {
-  const tema = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-  aplicarTema(tema);
-  try { localStorage.setItem('tema', tema); } catch {}
+$('arquivo').onchange = () => { lerArquivos([...$('arquivo').files]); $('arquivo').value = ''; };
+const janelaAdd = $('dlg-adicionar').firstElementChild;
+janelaAdd.addEventListener('dragover', ev => { ev.preventDefault(); janelaAdd.classList.add('soltando'); });
+janelaAdd.addEventListener('dragleave', ev => { if (!janelaAdd.contains(ev.relatedTarget)) janelaAdd.classList.remove('soltando'); });
+janelaAdd.addEventListener('drop', ev => {
+  ev.preventDefault(); janelaAdd.classList.remove('soltando');
+  if (ev.dataTransfer.files.length) lerArquivos([...ev.dataTransfer.files]);
+});
+
+// ---- Janelas: abre com foco dentro, Esc fecha, foco volta para quem abriu ----
+let origemFoco = null;
+function abrir(id, foco) {
+  origemFoco = document.activeElement;
+  $(id).hidden = false;
+  ($(foco) || $(id).querySelector('button, input, textarea')).focus();
+}
+function fechar(id) {
+  if (id === 'dlg-config' && cfg) post('/api/config', cfg);  // o robô grava e abre com elas da próxima vez
+  $(id).hidden = true;
+  if (origemFoco && document.contains(origemFoco)) origemFoco.focus();
+}
+document.addEventListener('keydown', ev => {
+  const aberta = [...document.querySelectorAll('.veu')].find(v => !v.hidden);
+  if (!aberta) return;
+  if (ev.key === 'Escape') { fechar(aberta.id); return; }
+  if (ev.key === 'Tab') {  // mantém o Tab dentro da janela
+    const focaveis = [...aberta.querySelectorAll('button:not(:disabled), input, textarea')];
+    const [primeiro, ultimo] = [focaveis[0], focaveis[focaveis.length - 1]];
+    if (ev.shiftKey && document.activeElement === primeiro) { ev.preventDefault(); ultimo.focus(); }
+    else if (!ev.shiftKey && document.activeElement === ultimo) { ev.preventDefault(); primeiro.focus(); }
+  }
+});
+for (const veu of document.querySelectorAll('.veu')) veu.addEventListener('click', ev => { if (ev.target === veu) fechar(veu.id); });
+
+// ---- Ações (um ouvinte só, para tudo que tem data-acao) ----
+async function acaoComAviso(url, dados, noDetalhe) {
+  const erro = await post(url, dados);
+  if (noDetalhe) { ultimoAvisoDet = erro || ''; renderDetalhe(); } else aviso(erro || '');
+  return erro;
+}
+const ACOES = {
+  'abrir-config': () => abrir('dlg-config', 'pasta'),
+  'fechar-config': () => fechar('dlg-config'),
+  'abrir-adicionar': () => abrir('dlg-adicionar', 'creds'),
+  'fechar-adicionar': () => { $('creds').value = ''; atualizarPrevia(); fechar('dlg-adicionar'); },
+  'escolher-arquivo': () => $('arquivo').click(),
+  'confirmar-adicionar': async () => {
+    const erro = await post('/api/adicionar', { credenciais: $('creds').value });
+    if (erro) { $('creds-erro').hidden = false; $('creds-erro').textContent = erro; return; }
+    filtro = 'todos'; ACOES['fechar-adicionar']();
+  },
+  'iniciar': () => { aviso(''); return acaoComAviso('/api/iniciar', cfg); },
+  'pedir-parar': () => {
+    const ocupados = Math.min(E.config.navegadores, E.servidores.filter(s => ['andamento', 'manual'].includes(M[s.status].grupo)).length);
+    $('stop-d').textContent = `${plural(ocupados, 'navegador será fechado', 'navegadores serão fechados')}. O que já foi baixado fica salvo e, ao iniciar de novo, o robô continua de onde parou.`;
+    abrir('dlg-parar');
+  },
+  'fechar-parar': () => fechar('dlg-parar'),
+  'parar': () => { fechar('dlg-parar'); return acaoComAviso('/api/parar'); },
+  'cancelar-desligamento': () => acaoComAviso('/api/cancelar-desligamento'),
+  'filtro': el => { filtro = el.dataset.id; render(); },
+  'sel': el => { sel = el.dataset.id; ultimoAvisoDet = ''; render(); $('detalhe').querySelector('h2')?.scrollIntoView({ block: 'nearest' }); },
+  'fechar-detalhe': () => { sel = null; render(); },
+  'manual': el => { el.disabled = true; return post('/api/manual', { id: el.dataset.id }); },
+  'repetir': el => acaoComAviso('/api/repetir', { id: el.dataset.id }, true),
+  'abrir-pasta': el => acaoComAviso('/api/abrir', { id: el.dataset.id }, true),
+  'alternar-registro': () => { registroAberto = !registroAberto; render(); },
 };
-try { aplicarTema(localStorage.getItem('tema') || 'dark'); } catch { aplicarTema('dark'); }
+document.addEventListener('click', ev => {
+  const el = ev.target.closest('[data-acao]');
+  if (el && !el.disabled && ACOES[el.dataset.acao]) ACOES[el.dataset.acao](el);
+});
 
 atualizar();
 </script>

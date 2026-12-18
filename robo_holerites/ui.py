@@ -368,7 +368,8 @@ class HoleriteApp:
     def add_bulk_credentials(self):
         novos = ler_credenciais(self.txt_bulk.get("1.0", "end"))
         if not novos:
-            messagebox.showwarning("Aviso", "Nenhuma credencial válida encontrada no texto.\nUse o formato: CPF;SENHA em cada linha.")
+            messagebox.showwarning("Aviso", "Não achei nenhum login com senha no texto.\n"
+                                            "Pode colar a lista do escritório, a mensagem do WhatsApp ou as colunas do Excel.")
             return
         self.credentials_list.extend(novos)
         self._refresh_list()
